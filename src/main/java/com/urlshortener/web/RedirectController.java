@@ -26,8 +26,11 @@ public class RedirectController {
      * 301: browsers may cache the redirect for a year, so later clicks never reach us.
      * 302: {@code no-store} makes every click come back here, which keeps analytics and expiry accurate.
      * X-Cache shows whether Redis answered (HIT) or PostgreSQL did (MISS).
+     *
+     * <p>Short codes never contain a dot, so paths such as {@code /index.html} or {@code /favicon.svg}
+     * don't match this mapping and fall through to the static web UI.
      */
-    @GetMapping("/{code}")
+    @GetMapping("/{code:[A-Za-z0-9_-]+}")
     @RateLimited("redirect")
     public ResponseEntity<Void> redirect(@PathVariable String code) {
         UrlService.Resolution resolution = urlService.resolve(code);

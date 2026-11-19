@@ -2,7 +2,9 @@
 
 A URL shortener built with **Java 21, Spring Boot 4, PostgreSQL and Redis**, packaged with **Docker Compose**.
 It uses Snowflake IDs for short codes, a Redis cache-aside layer for redirects, a distributed token-bucket rate
-limiter, custom aliases, link expiry, and a choice of 301 or 302 redirects.
+limiter, custom aliases, link expiry, and a choice of 301 or 302 redirects. It ships with a web UI and a REST API.
+
+![Web UI: shorten form with options, the created short link, and a list of recent links](docs/screenshot.png)
 
 ```
 POST /api/v1/urls  {"longUrl": "https://example.com/a/very/long/path"}
@@ -15,6 +17,7 @@ GET /8CKnK2f2X6
 ## Contents
 
 - [Quick start](#quick-start)
+- [Web UI](#web-ui)
 - [API](#api)
 - [Architecture](#architecture)
 - [Design decisions](#design-decisions)
@@ -33,7 +36,8 @@ docker compose up --build
 
 | Service    | Address                                  |
 |------------|------------------------------------------|
-| App        | http://localhost:8080                    |
+| Web UI     | http://localhost:8080                    |
+| REST API   | http://localhost:8080/api/v1/urls        |
 | Health     | http://localhost:8080/actuator/health    |
 | PostgreSQL | `localhost:5433` (user/pass `shortener`) |
 | Redis      | `localhost:6380`                         |
@@ -92,12 +96,41 @@ Errors use [RFC 9457 Problem Details](https://www.rfc-editor.org/rfc/rfc9457):
 
 Rate-limited endpoints return `X-RateLimit-Limit` and `X-RateLimit-Remaining`, plus `Retry-After` on a 429.
 
+## Web UI
+
+Open http://localhost:8080 to:
+
+- Shorten a link. A missing `https://` is added for you.
+- Set a custom alias, an expiry (presets or a date picker), and the redirect type. Choosing **301 Permanent**
+  turns off expiry, matching the server's rule.
+- Copy the short link with one click.
+- See errors next to the field they belong to: a taken alias (409), an invalid URL (400), or field validation
+  messages.
+- See the rate limit as it changes: remaining creations come from the `X-RateLimit-*` headers, and on a 429 the
+  Shorten button stays disabled while a `Retry-After` countdown runs.
+- Find recent links again. They're kept in `localStorage` and show expiry badges.
+- Use it on a phone, in light or dark mode, with a keyboard or a screen reader.
+
+People who open a dead short link in a browser see a proper page ("Link not found", "This link has expired",
+"Slow down") with the correct 404, 410 or 429 status, instead of raw JSON. API clients still get JSON problem
+details. The choice depends on the `Accept: text/html` header, and paths under `/api` always return JSON.
+
+**How it's built.** Plain HTML, CSS and JavaScript in
+[src/main/resources/static](src/main/resources/static), served by Spring Boot. There is no build step and no
+npm, so the UI ships in the same jar and Docker image as the API.
+
+- The redirect route is `/{code:[A-Za-z0-9_-]+}`. Short codes never contain a dot, so `/index.html` and
+  `/assets/app.js` fall through to the static file handler and never touch Redis or PostgreSQL.
+- Server data is only ever written with `textContent`, never `innerHTML`. Links are rendered only if they are
+  `http(s)`, and a Content Security Policy allows scripts from the same origin only. Together these block
+  script injection through a malicious long URL.
+
 ## Architecture
 
 ```mermaid
 flowchart LR
-    C[Client] -->|POST /api/v1/urls| A[Spring Boot app]
-    C -->|GET /code| A
+    B[Browser UI] -->|POST /api/v1/urls| A[Spring Boot app]
+    C[Clicks / API clients] -->|GET /code| A
     A -->|token bucket, Lua| R[(Redis)]
     A -->|cache-aside reads| R
     A -->|source of truth| P[(PostgreSQL)]
@@ -228,7 +261,7 @@ rule with a `CHECK` constraint.
 ./mvnw verify
 ```
 
-There are 82 tests. Integration tests run against **real PostgreSQL 17 and Redis 7.4 containers** through
+There are 91 tests. Integration tests run against **real PostgreSQL 17 and Redis 7.4 containers** through
 Testcontainers, so Docker must be running. Without Docker, the integration tests are skipped and the unit
 tests still run.
 
@@ -239,6 +272,7 @@ tests still run.
 | Cache-aside         | MISS then HIT, served from Redis after the row is deleted, negative caching, TTL capped by expiry, Redis outage |
 | Rate limiting       | 429 with `Retry-After`, per-client buckets, refill over time, key TTL, fail-open        |
 | Aliases, 301/302, expiry | Conflicts, reserved words, validation, redirect status and headers, 410 Gone       |
+| Web UI              | Static files served, never mistaken for short codes, HTML error pages for browsers, JSON for API clients, HTML escaping |
 
 ## Configuration
 
@@ -262,9 +296,11 @@ src/main/java/com/urlshortener/
 ├── id/          SnowflakeIdGenerator, Base62
 ├── url/         ShortUrl entity, repository, UrlService (cache-aside), UrlCache, validation, cleanup job
 ├── ratelimit/   @RateLimited, interceptor, Redis token bucket
-├── web/         REST controllers, DTOs, Problem Details error handling
+├── web/         REST controllers, DTOs, error handling (JSON problem details or HTML pages)
 └── config/      Typed properties, beans, MVC config
 src/main/resources/
+├── static/                  Web UI: index.html, assets/app.css, assets/app.js
+├── pages/link-error.html    Browser error page (404 / 410 / 429)
 ├── db/migration/            Flyway SQL
 └── scripts/token_bucket.lua
 ```
@@ -273,6 +309,7 @@ src/main/resources/
 
 - [x] Snowflake IDs, Base62 codes, cache-aside with Redis, token-bucket rate limiting
 - [x] Custom aliases, expiry, 301 vs 302, Docker Compose, Testcontainers
+- [x] Web UI served by the same app, with browser-friendly error pages
 - [ ] Click analytics: publish click events to **Kafka** and aggregate them asynchronously, off the redirect path
 - [ ] Deploy to **AWS**: ECS Fargate, RDS PostgreSQL, ElastiCache Redis, ALB
 - [ ] Machine ID leasing through Redis, so instances can autoscale without manually assigned IDs

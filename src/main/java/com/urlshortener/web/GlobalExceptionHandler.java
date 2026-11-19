@@ -5,32 +5,72 @@ import com.urlshortener.url.AliasUnavailableException;
 import com.urlshortener.url.InvalidUrlRequestException;
 import com.urlshortener.url.ShortUrlExpiredException;
 import com.urlshortener.url.ShortUrlNotFoundException;
+import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.HttpStatusCode;
+import org.springframework.http.MediaType;
 import org.springframework.http.ProblemDetail;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
+import org.springframework.web.context.request.ServletWebRequest;
 import org.springframework.web.context.request.WebRequest;
 import org.springframework.web.servlet.mvc.method.annotation.ResponseEntityExceptionHandler;
+import org.springframework.web.servlet.resource.NoResourceFoundException;
 
+import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
-/** Maps exceptions to RFC 9457 Problem Details ({@code application/problem+json}). */
+/**
+ * Maps exceptions to responses.
+ *
+ * <ul>
+ *   <li>API clients get RFC 9457 Problem Details ({@code application/problem+json}).</li>
+ *   <li>People who click a dead short link in a browser ({@code Accept: text/html}, outside {@code /api})
+ *       get a readable HTML page with the same status code.</li>
+ * </ul>
+ */
 @RestControllerAdvice
 public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
 
+    private static final MediaType TEXT_HTML_UTF8 = new MediaType(MediaType.TEXT_HTML, StandardCharsets.UTF_8);
+
+    private final ErrorPageRenderer errorPage;
+
+    public GlobalExceptionHandler(ErrorPageRenderer errorPage) {
+        this.errorPage = errorPage;
+    }
+
     @ExceptionHandler(ShortUrlNotFoundException.class)
-    ProblemDetail handleNotFound(ShortUrlNotFoundException e) {
-        return problem(HttpStatus.NOT_FOUND, "Short URL not found", e.getMessage());
+    ResponseEntity<Object> handleNotFound(ShortUrlNotFoundException e, HttpServletRequest request) {
+        ResponseEntity.BodyBuilder response = ResponseEntity.status(HttpStatus.NOT_FOUND);
+        return wantsHtml(request)
+                ? htmlPage(response, HttpStatus.NOT_FOUND, "Link not found",
+                        "This short link doesn't exist. Check it for typos, or create a new one.")
+                : response.body(problem(HttpStatus.NOT_FOUND, "Short URL not found", e.getMessage()));
     }
 
     @ExceptionHandler(ShortUrlExpiredException.class)
-    ProblemDetail handleExpired(ShortUrlExpiredException e) {
-        return problem(HttpStatus.GONE, "Short URL expired", e.getMessage());
+    ResponseEntity<Object> handleExpired(ShortUrlExpiredException e, HttpServletRequest request) {
+        ResponseEntity.BodyBuilder response = ResponseEntity.status(HttpStatus.GONE);
+        return wantsHtml(request)
+                ? htmlPage(response, HttpStatus.GONE, "This link has expired",
+                        "Whoever created it set an expiry date, so it no longer redirects anywhere.")
+                : response.body(problem(HttpStatus.GONE, "Short URL expired", e.getMessage()));
+    }
+
+    @ExceptionHandler(RateLimitExceededException.class)
+    ResponseEntity<Object> handleRateLimited(RateLimitExceededException e, HttpServletRequest request) {
+        long retryAfter = e.decision().retryAfterSeconds();
+        ResponseEntity.BodyBuilder response = ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS)
+                .header(HttpHeaders.RETRY_AFTER, Long.toString(retryAfter));
+        return wantsHtml(request)
+                ? htmlPage(response, HttpStatus.TOO_MANY_REQUESTS, "Slow down",
+                        "Too many requests from your network. Try again in " + retryAfter + " second(s).")
+                : response.body(problem(HttpStatus.TOO_MANY_REQUESTS, "Too many requests", e.getMessage()));
     }
 
     @ExceptionHandler(AliasUnavailableException.class)
@@ -41,14 +81,6 @@ public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
     @ExceptionHandler(InvalidUrlRequestException.class)
     ProblemDetail handleInvalidRequest(InvalidUrlRequestException e) {
         return problem(HttpStatus.BAD_REQUEST, "Invalid request", e.getMessage());
-    }
-
-    @ExceptionHandler(RateLimitExceededException.class)
-    ResponseEntity<ProblemDetail> handleRateLimited(RateLimitExceededException e) {
-        ProblemDetail body = problem(HttpStatus.TOO_MANY_REQUESTS, "Too many requests", e.getMessage());
-        return ResponseEntity.status(HttpStatus.TOO_MANY_REQUESTS)
-                .header(HttpHeaders.RETRY_AFTER, Long.toString(e.decision().retryAfterSeconds()))
-                .body(body);
     }
 
     /** Adds a field -> message map so clients can show validation errors next to inputs. */
@@ -62,6 +94,30 @@ public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
         body.setTitle("Validation failed");
         body.setProperty("errors", errors);
         return handleExceptionInternal(ex, body, headers, status, request);
+    }
+
+    /** Unknown static paths (e.g. /old-page.html) also get the HTML page when a browser asks. */
+    @Override
+    protected ResponseEntity<Object> handleNoResourceFoundException(NoResourceFoundException ex, HttpHeaders headers,
+                                                                    HttpStatusCode status, WebRequest request) {
+        if (request instanceof ServletWebRequest servletRequest && wantsHtml(servletRequest.getRequest())) {
+            return htmlPage(ResponseEntity.status(HttpStatus.NOT_FOUND), HttpStatus.NOT_FOUND, "Page not found",
+                    "There's nothing at this address.");
+        }
+        return super.handleNoResourceFoundException(ex, headers, status, request);
+    }
+
+    private static boolean wantsHtml(HttpServletRequest request) {
+        if (request.getRequestURI().startsWith("/api/")) {
+            return false;
+        }
+        String accept = request.getHeader(HttpHeaders.ACCEPT);
+        return accept != null && accept.contains(MediaType.TEXT_HTML_VALUE);
+    }
+
+    private ResponseEntity<Object> htmlPage(ResponseEntity.BodyBuilder response, HttpStatus status,
+                                            String heading, String message) {
+        return response.contentType(TEXT_HTML_UTF8).body(errorPage.render(status, heading, message));
     }
 
     private static ProblemDetail problem(HttpStatus status, String title, String detail) {

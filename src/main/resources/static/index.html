@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy"
+        content="default-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'">
+  <meta name="description" content="Shorten long links, with custom aliases, expiring links and fast Redis-cached redirects.">
+  <title>URL Shortener</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/assets/app.css">
+  <script type="module" src="/assets/app.js"></script>
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="/">
+        <img src="/favicon.svg" alt="" width="28" height="28">
+        <span>URL Shortener</span>
+      </a>
+    </div>
+  </header>
+
+  <main class="container">
+    <section class="hero">
+      <h1>Make long links short.</h1>
+      <p class="lead">Paste a URL to get a short link. Add a custom alias, set it to expire, or choose how browsers redirect.</p>
+    </section>
+
+    <section class="card" aria-label="Shorten a link">
+      <form id="shorten-form" novalidate>
+        <div class="field">
+          <label for="longUrl">Long URL</label>
+          <div class="input-row">
+            <input id="longUrl" name="longUrl" type="url" inputmode="url" autocomplete="off" spellcheck="false"
+                   placeholder="https://example.com/a/really/long/link" required maxlength="2048"
+                   aria-describedby="longUrl-error">
+            <button type="submit" class="btn btn-primary" id="submit-btn">
+              <span class="btn-label">Shorten</span>
+              <span class="spinner" aria-hidden="true"></span>
+            </button>
+          </div>
+          <p class="field-error" id="longUrl-error" hidden></p>
+        </div>
+
+        <details class="options" id="options">
+          <summary>Options <span class="summary-hint">custom alias, expiry, redirect type</span></summary>
+
+          <div class="options-grid">
+            <div class="field">
+              <label for="customAlias">Custom alias <span class="optional">optional</span></label>
+              <div class="prefixed">
+                <span class="prefix" id="alias-prefix">localhost/</span>
+                <input id="customAlias" name="customAlias" type="text" autocomplete="off" spellcheck="false"
+                       placeholder="my-link" maxlength="32" aria-describedby="customAlias-hint customAlias-error">
+              </div>
+              <p class="hint" id="customAlias-hint">3–32 letters, numbers, hyphens or underscores. Case-sensitive.</p>
+              <p class="field-error" id="customAlias-error" hidden></p>
+            </div>
+
+            <div class="field">
+              <label for="expiry">Expires</label>
+              <select id="expiry" name="expiry" aria-describedby="expiresAt-error">
+                <option value="never">Never</option>
+                <option value="3600">In 1 hour</option>
+                <option value="86400">In 24 hours</option>
+                <option value="604800">In 7 days</option>
+                <option value="2592000">In 30 days</option>
+                <option value="custom">Pick a date…</option>
+              </select>
+              <input id="expiresAt" name="expiresAt" type="datetime-local" aria-label="Expiry date and time" hidden>
+              <p class="hint" id="expiry-hint" hidden>Permanent redirects can't expire.</p>
+              <p class="field-error" id="expiresAt-error" hidden></p>
+            </div>
+
+            <fieldset class="field redirect-field">
+              <legend>Redirect type</legend>
+              <div class="radio-cards">
+                <label class="radio-card">
+                  <input type="radio" name="redirectType" value="TEMPORARY" checked>
+                  <span class="radio-body">
+                    <span class="radio-title">302 Temporary <span class="tag">default</span></span>
+                    <span class="radio-text">Every click comes back to the server, so the link can expire and clicks can be counted.</span>
+                  </span>
+                </label>
+                <label class="radio-card">
+                  <input type="radio" name="redirectType" value="PERMANENT">
+                  <span class="radio-body">
+                    <span class="radio-title">301 Permanent</span>
+                    <span class="radio-text">Browsers remember it, so repeat visits skip the server. Fastest, but it can never expire.</span>
+                  </span>
+                </label>
+              </div>
+            </fieldset>
+          </div>
+        </details>
+
+        <div class="alert" id="form-alert" role="alert" hidden></div>
+        <p class="quota" id="quota" hidden></p>
+      </form>
+    </section>
+
+    <section class="card result" id="result" hidden aria-live="polite" aria-label="Your short link">
+      <div class="result-head">
+        <span class="result-label">Your short link is ready</span>
+      </div>
+      <div class="result-row">
+        <a id="result-link" class="short-link" href="/" target="_blank" rel="noopener noreferrer"></a>
+        <button class="btn btn-secondary" id="copy-btn" type="button">Copy</button>
+      </div>
+      <dl class="meta">
+        <div class="meta-item meta-wide">
+          <dt>Destination</dt>
+          <dd id="result-long" class="truncate"></dd>
+        </div>
+        <div class="meta-item">
+          <dt>Redirect</dt>
+          <dd id="result-type"></dd>
+        </div>
+        <div class="meta-item">
+          <dt>Expires</dt>
+          <dd id="result-expiry"></dd>
+        </div>
+      </dl>
+    </section>
+
+    <section class="recent" id="recent" hidden aria-labelledby="recent-title">
+      <div class="recent-head">
+        <h2 id="recent-title">Recent links</h2>
+        <button class="btn-text" id="clear-recent" type="button">Clear</button>
+      </div>
+      <p class="hint">Saved in this browser only.</p>
+      <ul class="recent-list" id="recent-list"></ul>
+    </section>
+
+    <section class="features" aria-label="How it works">
+      <article class="feature">
+        <h3>Snowflake IDs</h3>
+        <p>Codes come from 64-bit time-ordered IDs, Base62-encoded. Unique across servers with no coordination.</p>
+      </article>
+      <article class="feature">
+        <h3>Redis cache</h3>
+        <p>Redirects are served from Redis (cache-aside), with PostgreSQL as the source of truth.</p>
+      </article>
+      <article class="feature">
+        <h3>Rate limited</h3>
+        <p>A token bucket in Redis allows short bursts, then answers HTTP 429 with a retry time.</p>
+      </article>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container">Java 21 · Spring Boot · PostgreSQL · Redis · Docker</div>
+  </footer>
+
+  <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+</body>
+</html>
