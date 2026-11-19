@@ -1,0 +1,53 @@
+package com.urlshortener.ratelimit;
+
+import com.urlshortener.config.AppProperties;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
+import org.springframework.stereotype.Component;
+import org.springframework.web.method.HandlerMethod;
+import org.springframework.web.servlet.HandlerInterceptor;
+
+/**
+ * Runs before any controller method annotated with {@link RateLimited}. Adds the standard
+ * {@code X-RateLimit-*} headers and throws {@link RateLimitExceededException} (mapped to 429) when the
+ * bucket is empty.
+ *
+ * <p>The client is identified by {@code request.getRemoteAddr()}. With
+ * {@code server.forward-headers-strategy=native}, Tomcat resolves that from {@code X-Forwarded-For}
+ * only when the request came through a trusted (private-network) proxy such as an AWS ALB, so clients
+ * can't dodge the limit by sending a fake header.
+ */
+@Component
+public class RateLimitInterceptor implements HandlerInterceptor {
+
+    private final TokenBucketRateLimiter limiter;
+    private final AppProperties.RateLimit config;
+
+    public RateLimitInterceptor(TokenBucketRateLimiter limiter, AppProperties properties) {
+        this.limiter = limiter;
+        this.config = properties.rateLimit();
+    }
+
+    @Override
+    public boolean preHandle(HttpServletRequest request, HttpServletResponse response, Object handler) {
+        if (!config.enabled() || !(handler instanceof HandlerMethod method)) {
+            return true;
+        }
+        RateLimited annotation = method.getMethodAnnotation(RateLimited.class);
+        if (annotation == null) {
+            return true;
+        }
+        AppProperties.Bucket bucket = config.buckets().get(annotation.value());
+        if (bucket == null) {
+            throw new IllegalStateException("No rate limit bucket configured under app.rate-limit.buckets." + annotation.value());
+        }
+
+        RateLimitDecision decision = limiter.tryConsume(annotation.value() + ":" + request.getRemoteAddr(), bucket);
+        response.setHeader("X-RateLimit-Limit", Long.toString(decision.limit()));
+        response.setHeader("X-RateLimit-Remaining", Long.toString(decision.remaining()));
+        if (!decision.allowed()) {
+            throw new RateLimitExceededException(decision);
+        }
+        return true;
+    }
+}

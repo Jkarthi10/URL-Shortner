@@ -1,0 +1,61 @@
+# Defaults target a local `docker compose up postgres redis`.
+# Every value can be overridden with an environment variable via relaxed binding, e.g.
+#   SPRING_DATASOURCE_URL, SPRING_DATA_REDIS_HOST, APP_BASE_URL, APP_SNOWFLAKE_MACHINE_ID
+
+spring:
+  application:
+    name: url-shortener
+  datasource:
+    url: jdbc:postgresql://localhost:5433/urlshortener
+    username: shortener
+    password: shortener
+    hikari:
+      maximum-pool-size: 10
+  jpa:
+    open-in-view: false
+    hibernate:
+      ddl-auto: validate   # Flyway owns the schema; Hibernate only checks it matches the entities
+  data:
+    redis:
+      host: localhost
+      port: 6380
+      # Short timeouts: if Redis is down we'd rather fall back to PostgreSQL fast than hang redirects.
+      timeout: 500ms
+      connect-timeout: 500ms
+
+server:
+  port: 8080
+  # Trust X-Forwarded-For only from private-network proxies (e.g. an AWS ALB) when resolving the client IP.
+  forward-headers-strategy: native
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info
+  endpoint:
+    health:
+      probes:
+        enabled: true
+
+app:
+  base-url: http://localhost:8080
+  snowflake:
+    machine-id: 0                  # MUST be unique per running instance (0-1023)
+    epoch: 2026-01-01T00:00:00Z    # never change this after go-live, or IDs could repeat
+  cache:
+    ttl: 24h
+    negative-ttl: 60s
+  rate-limit:
+    enabled: true
+    buckets:
+      create:                      # POST /api/v1/urls: bursts of 20, then 1 every 5 s (12/min)
+        capacity: 20
+        refill-per-second: 0.2
+      redirect:                    # GET /{code}: bursts of 200, then 50/s
+        capacity: 200
+        refill-per-second: 50
+  cleanup:
+    enabled: true
+    cron: "0 0 * * * *"            # hourly
+    grace-period: 30d              # expired links answer 410 for 30 days, then they are deleted
