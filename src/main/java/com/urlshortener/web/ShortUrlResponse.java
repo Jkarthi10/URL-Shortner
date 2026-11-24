@@ -5,6 +5,7 @@ import com.urlshortener.url.ShortUrl;
 
 import java.time.Instant;
 
+/** @param status ACTIVE, EXPIRED or DISABLED */
 public record ShortUrlResponse(
         String shortCode,
         String shortUrl,
@@ -13,9 +14,10 @@ public record ShortUrlResponse(
         RedirectType redirectType,
         int redirectStatus,
         Instant createdAt,
-        Instant expiresAt) {
+        Instant expiresAt,
+        ShortUrl.Status status) {
 
-    static ShortUrlResponse from(ShortUrl url, String baseUrl) {
+    static ShortUrlResponse from(ShortUrl url, String baseUrl, Instant now) {
         String base = baseUrl.endsWith("/") ? baseUrl.substring(0, baseUrl.length() - 1) : baseUrl;
         return new ShortUrlResponse(
                 url.getShortCode(),
@@ -25,6 +27,7 @@ public record ShortUrlResponse(
                 url.getRedirectType(),
                 url.getRedirectType().status().value(),
                 url.getCreatedAt(),
-                url.getExpiresAt());
+                url.getExpiresAt(),
+                url.status(now));
     }
 }

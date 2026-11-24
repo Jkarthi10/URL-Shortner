@@ -1,8 +1,11 @@
 package com.urlshortener.ratelimit;
 
 import com.urlshortener.config.AppProperties;
+import com.urlshortener.security.UserPrincipal;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.context.SecurityContextHolder;
 import org.springframework.stereotype.Component;
 import org.springframework.web.method.HandlerMethod;
 import org.springframework.web.servlet.HandlerInterceptor;
@@ -12,10 +15,10 @@ import org.springframework.web.servlet.HandlerInterceptor;
  * {@code X-RateLimit-*} headers and throws {@link RateLimitExceededException} (mapped to 429) when the
  * bucket is empty.
  *
- * <p>The client is identified by {@code request.getRemoteAddr()}. With
+ * <p>Anonymous clients are identified by {@code request.getRemoteAddr()}. With
  * {@code server.forward-headers-strategy=native}, Tomcat resolves that from {@code X-Forwarded-For}
- * only when the request came through a trusted (private-network) proxy such as an AWS ALB, so clients
- * can't dodge the limit by sending a fake header.
+ * only when the request came through a trusted (private-network) proxy such as an AWS ALB or Caddy, so
+ * clients can't dodge the limit by sending a fake header.
  */
 @Component
 public class RateLimitInterceptor implements HandlerInterceptor {
@@ -37,17 +40,37 @@ public class RateLimitInterceptor implements HandlerInterceptor {
         if (annotation == null) {
             return true;
         }
-        AppProperties.Bucket bucket = config.buckets().get(annotation.value());
-        if (bucket == null) {
-            throw new IllegalStateException("No rate limit bucket configured under app.rate-limit.buckets." + annotation.value());
+
+        UserPrincipal user = currentUser();
+        String bucketName;
+        String key;
+        if (user != null && !annotation.authenticated().isEmpty()) {
+            bucketName = annotation.authenticated();
+            key = bucketName + ":user:" + user.id();
+        } else {
+            bucketName = annotation.value();
+            key = bucketName + ":" + request.getRemoteAddr();
         }
 
-        RateLimitDecision decision = limiter.tryConsume(annotation.value() + ":" + request.getRemoteAddr(), bucket);
+        AppProperties.Bucket bucket = config.buckets().get(bucketName);
+        if (bucket == null) {
+            throw new IllegalStateException("No rate limit bucket configured under app.rate-limit.buckets." + bucketName);
+        }
+
+        RateLimitDecision decision = limiter.tryConsume(key, bucket);
         response.setHeader("X-RateLimit-Limit", Long.toString(decision.limit()));
         response.setHeader("X-RateLimit-Remaining", Long.toString(decision.remaining()));
         if (!decision.allowed()) {
             throw new RateLimitExceededException(decision);
         }
         return true;
+    }
+
+    private static UserPrincipal currentUser() {
+        Authentication authentication = SecurityContextHolder.getContext().getAuthentication();
+        if (authentication != null && authentication.getPrincipal() instanceof UserPrincipal principal) {
+            return principal;
+        }
+        return null;
     }
 }

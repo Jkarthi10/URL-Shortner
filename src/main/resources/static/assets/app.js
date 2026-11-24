@@ -1,13 +1,14 @@
-// URL Shortener web UI.
-// Plain JavaScript with no build step. It talks to the REST API on the same origin, and all
-// server data is written with textContent (never innerHTML), so link data can't inject markup.
+// Home page: shorten a link. Shared helpers (API calls with CSRF, nav, clipboard, formatting) live in common.js.
+
+import {
+  $, el, api, getSession, renderNav, NetworkError, copyToClipboard, safeHref, displayUrl, capitalize,
+  relativeTime, formatDate, toLocalInputValue,
+} from './common.js';
 
 const API_URL = '/api/v1/urls';
 const RECENT_KEY = 'url-shortener.recent';
 const MAX_RECENT = 10;
 const ALIAS_PATTERN = /^[A-Za-z0-9_-]{3,32}$/;
-
-const $ = (selector) => document.querySelector(selector);
 
 const ui = {
   form: $('#shorten-form'),
@@ -21,16 +22,17 @@ const ui = {
   submit: $('#submit-btn'),
   alert: $('#form-alert'),
   quota: $('#quota'),
+  ownerHint: $('#owner-hint'),
   result: $('#result'),
   resultLink: $('#result-link'),
   resultLong: $('#result-long'),
   resultType: $('#result-type'),
   resultExpiry: $('#result-expiry'),
+  resultManage: $('#result-manage'),
   copyButton: $('#copy-btn'),
   recent: $('#recent'),
   recentList: $('#recent-list'),
   clearRecent: $('#clear-recent'),
-  toast: $('#toast'),
 };
 
 /** API field name -> input element, used to show validation errors next to the right input. */
@@ -41,7 +43,6 @@ const FIELDS = {
 };
 
 let cooldownTimer = null;
-let toastTimer = null;
 
 class FieldError extends Error {
   constructor(field, message) {
@@ -54,7 +55,7 @@ class FieldError extends Error {
 // Setup
 // ---------------------------------------------------------------------------------------------
 
-function init() {
+async function init() {
   ui.aliasPrefix.textContent = `${location.host}/`;
 
   ui.form.addEventListener('submit', onSubmit);
@@ -77,6 +78,13 @@ function init() {
   syncExpiryControls();
   renderRecent();
   setInterval(renderRecent, 60_000); // keep "expires in ..." labels current
+
+  renderNav();
+  const session = await getSession();
+  ui.ownerHint.replaceChildren(...(session.authenticated
+    ? ['Links you create are saved to ', el('a', { href: '/account.html', textContent: 'My links' }), '.']
+    : [el('a', { href: '/login.html#signup', textContent: 'Sign up' }), ' to edit, delete and keep track of your links.']));
+  ui.ownerHint.hidden = false;
 }
 
 /** Permanent (301) links can't expire, so the expiry picker is disabled for them. */
@@ -116,30 +124,24 @@ async function onSubmit(event) {
   }
 
   setLoading(true);
-  let response;
-  let body;
+  let result;
   try {
-    response = await fetch(API_URL, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-      body: JSON.stringify(payload),
-    });
-    body = await readJson(response);
-  } catch {
-    showAlert("Couldn't reach the server. Check that it's running, then try again.");
+    result = await api('POST', API_URL, payload);
+  } catch (error) {
+    showAlert(error instanceof NetworkError ? error.message : 'Something went wrong. Try again.');
     return;
   } finally {
     setLoading(false);
   }
 
-  showQuota(response);
-  if (response.ok) {
-    showResult(body);
-    addRecent(body);
+  showQuota(result.headers);
+  if (result.ok) {
+    showResult(result.data);
+    addRecent(result.data);
     ui.longUrl.value = '';
     ui.alias.value = '';
   } else {
-    handleApiError(response, body);
+    handleApiError(result);
   }
 }
 
@@ -186,37 +188,27 @@ function selectedExpiry() {
   return new Date(Date.now() + Number(choice) * 1000).toISOString();
 }
 
-async function readJson(response) {
-  const text = await response.text();
-  if (!text) return null;
-  try {
-    return JSON.parse(text);
-  } catch {
-    return null;
-  }
-}
-
 /** Turns an RFC 9457 problem response into messages next to the right fields. */
-function handleApiError(response, body) {
-  if (response.status === 429) {
-    startCooldown(Number(response.headers.get('Retry-After')) || 5);
+function handleApiError({ status, data, headers }) {
+  if (status === 429) {
+    startCooldown(Number(headers.get('Retry-After')) || 5);
     return;
   }
 
-  const detail = body?.detail ?? `Something went wrong (HTTP ${response.status}).`;
+  const detail = data?.detail ?? `Something went wrong (HTTP ${status}).`;
 
-  if (body?.errors && typeof body.errors === 'object') {
+  if (data?.errors && typeof data.errors === 'object') {
     let shown = false;
-    for (const [field, message] of Object.entries(body.errors)) {
+    for (const [field, message] of Object.entries(data.errors)) {
       shown = showFieldError(field, capitalize(String(message))) || shown;
     }
     if (shown) return;
   }
 
-  if (response.status === 409 && showFieldError('customAlias', detail)) return;
+  if (status === 409 && showFieldError('customAlias', detail)) return;
 
-  if (response.status === 400) {
-    const field = detail.startsWith('longUrl') ? 'longUrl'
+  if (status === 400) {
+    const field = detail.startsWith('longUrl') || /shortener|flagged|Safe Browsing/i.test(detail) ? 'longUrl'
       : detail.startsWith('customAlias') ? 'customAlias'
       : /expir/i.test(detail) ? 'expiresAt'
       : null;
@@ -248,9 +240,9 @@ function startCooldown(seconds) {
 }
 
 /** Shows the token bucket state from the X-RateLimit-* headers. */
-function showQuota(response) {
-  const limit = Number(response.headers.get('X-RateLimit-Limit'));
-  const remaining = Number(response.headers.get('X-RateLimit-Remaining'));
+function showQuota(headers) {
+  const limit = Number(headers.get('X-RateLimit-Limit'));
+  const remaining = Number(headers.get('X-RateLimit-Remaining'));
   if (!limit || Number.isNaN(remaining)) return;
 
   ui.quota.textContent = remaining > 0
@@ -264,7 +256,7 @@ function showQuota(response) {
 // Rendering
 // ---------------------------------------------------------------------------------------------
 
-function showResult(link) {
+async function showResult(link) {
   ui.resultLink.href = safeHref(link.shortUrl);
   ui.resultLink.textContent = displayUrl(link.shortUrl);
   ui.resultLong.textContent = link.longUrl;
@@ -275,7 +267,9 @@ function showResult(link) {
     : 'Never';
 
   ui.copyButton.dataset.url = link.shortUrl;
-  resetCopyButton(ui.copyButton);
+  ui.copyButton.textContent = 'Copy';
+  ui.copyButton.classList.remove('copied');
+  ui.resultManage.hidden = !(await getSession()).authenticated;
   ui.result.hidden = false;
   ui.result.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
 }
@@ -290,8 +284,7 @@ function renderRecentItem(entry) {
   const expired = Boolean(entry.expiresAt) && new Date(entry.expiresAt) <= new Date();
   const item = el('li', { className: expired ? 'recent-item is-expired' : 'recent-item' });
 
-  const main = el('div', { className: 'recent-main' });
-  main.append(
+  const main = el('div', { className: 'recent-main' },
     el('a', {
       href: safeHref(entry.shortUrl),
       target: '_blank',
@@ -371,62 +364,12 @@ function setLoading(loading) {
   ui.submit.disabled = loading || cooldownTimer !== null;
 }
 
-function showToast(message) {
-  ui.toast.textContent = message;
-  ui.toast.hidden = false;
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { ui.toast.hidden = true; }, 1800);
-}
-
-// ---------------------------------------------------------------------------------------------
-// Clipboard
-// ---------------------------------------------------------------------------------------------
-
-async function copyToClipboard(text, button) {
-  if (!text) return;
-  let copied = false;
-  // The async Clipboard API needs a secure context (HTTPS or localhost).
-  if (navigator.clipboard && window.isSecureContext) {
-    try {
-      await navigator.clipboard.writeText(text);
-      copied = true;
-    } catch {
-      // fall back below
-    }
-  }
-  if (!copied) copied = legacyCopy(text);
-
-  if (copied) {
-    button.textContent = 'Copied';
-    button.classList.add('copied');
-    setTimeout(() => resetCopyButton(button), 1500);
-    showToast('Copied to clipboard');
-  } else {
-    showToast('Copy failed. Select the link and press Ctrl+C.');
-  }
-}
-
-function legacyCopy(text) {
-  const area = document.createElement('textarea');
-  area.value = text;
-  area.setAttribute('readonly', '');
-  area.style.position = 'fixed';
-  area.style.opacity = '0';
-  document.body.append(area);
-  area.select();
-  let copied = false;
-  try {
-    copied = document.execCommand('copy');
-  } catch {
-    copied = false;
-  }
-  area.remove();
-  return copied;
-}
-
-function resetCopyButton(button) {
-  button.textContent = 'Copy';
-  button.classList.remove('copied');
+/** "longUrl must start with ..." -> "The URL must start with ..." */
+function humanize(detail) {
+  return detail
+    .replace(/^longUrl\b/, 'The URL')
+    .replace(/^customAlias\b/, 'The alias')
+    .replace(/^expiresAt\b/, 'The expiry time');
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -469,68 +412,6 @@ function isValidEntry(entry) {
     && typeof entry.shortCode === 'string'
     && typeof entry.shortUrl === 'string'
     && typeof entry.longUrl === 'string';
-}
-
-// ---------------------------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------------------------
-
-function el(tag, properties) {
-  return Object.assign(document.createElement(tag), properties);
-}
-
-/** Only ever link to http(s) URLs. */
-function safeHref(url) {
-  try {
-    const parsed = new URL(url, location.href);
-    return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? parsed.href : '#';
-  } catch {
-    return '#';
-  }
-}
-
-function displayUrl(url) {
-  return String(url).replace(/^https?:\/\//, '');
-}
-
-function capitalize(text) {
-  return text.charAt(0).toUpperCase() + text.slice(1);
-}
-
-/** "longUrl must start with ..." -> "The URL must start with ..." */
-function humanize(detail) {
-  return detail
-    .replace(/^longUrl\b/, 'The URL')
-    .replace(/^customAlias\b/, 'The alias')
-    .replace(/^expiresAt\b/, 'The expiry time');
-}
-
-const relativeFormat = new Intl.RelativeTimeFormat(undefined, { numeric: 'auto' });
-const RELATIVE_UNITS = [
-  ['year', 31_536_000],
-  ['month', 2_592_000],
-  ['week', 604_800],
-  ['day', 86_400],
-  ['hour', 3_600],
-  ['minute', 60],
-];
-
-function relativeTime(iso) {
-  const seconds = Math.round((new Date(iso).getTime() - Date.now()) / 1000);
-  for (const [unit, size] of RELATIVE_UNITS) {
-    if (Math.abs(seconds) >= size) return relativeFormat.format(Math.round(seconds / size), unit);
-  }
-  return relativeFormat.format(seconds, 'second');
-}
-
-function formatDate(iso) {
-  return new Date(iso).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
-}
-
-function toLocalInputValue(date) {
-  const pad = (n) => String(n).padStart(2, '0');
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
-    + `T${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
 init();

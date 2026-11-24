@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Report a link · URL Shortener</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/assets/app.css">
+  <script type="module" src="/assets/report.js"></script>
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="/">
+        <img src="/favicon.svg" alt="" width="28" height="28">
+        <span>URL Shortener</span>
+      </a>
+      <nav class="nav" id="site-nav" aria-label="Account"></nav>
+    </div>
+  </header>
+
+  <main class="container narrow">
+    <section class="card" id="report-card">
+      <h1 class="auth-title">Report a link</h1>
+      <p class="hint auth-sub">Seen a short link used for phishing, malware or spam? Tell us and we'll review it.</p>
+
+      <form id="report-form" class="stack" novalidate>
+        <div class="field">
+          <label for="link">Short link</label>
+          <input id="link" name="link" type="text" required maxlength="300" autocomplete="off" spellcheck="false"
+                 placeholder="https://your-short-domain/abc123" aria-describedby="link-error">
+          <p class="field-error" id="link-error" hidden></p>
+        </div>
+        <div class="field">
+          <label for="reason">What's wrong with it?</label>
+          <select id="reason" name="reason">
+            <option value="PHISHING">Phishing (asks for passwords or payment details)</option>
+            <option value="MALWARE">Malware or a harmful download</option>
+            <option value="SPAM">Spam</option>
+            <option value="OTHER">Something else</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="details">Details <span class="optional">optional</span></label>
+          <textarea id="details" name="details" rows="4" maxlength="1000"
+                    placeholder="Where did you see it? What does it do?"></textarea>
+        </div>
+
+        <div class="alert" id="report-alert" role="alert" hidden></div>
+        <button type="submit" class="btn btn-primary btn-block" id="report-submit">
+          <span class="btn-label">Send report</span>
+          <span class="spinner" aria-hidden="true"></span>
+        </button>
+      </form>
+
+      <div class="done" id="report-done" hidden role="status">
+        <p class="done-title">Thanks, we've got it.</p>
+        <p class="hint">An admin will review the link. Links confirmed as harmful are disabled and stop working for everyone.</p>
+        <button class="btn btn-secondary" type="button" id="report-another">Report another link</button>
+      </div>
+    </section>
+    <p class="hint center"><a href="/">← Back to the shortener</a></p>
+  </main>
+</body>
+</html>

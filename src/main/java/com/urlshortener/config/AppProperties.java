@@ -51,7 +51,8 @@ public record AppProperties(
     /**
      * @param enabled     whether the scheduled purge of long-expired links runs
      * @param gracePeriod expired links are kept this long (still answering 410 Gone) before being deleted
+     * @param batchSize   rows deleted per transaction, so a big backlog never becomes one huge, lock-heavy DELETE
      */
-    public record Cleanup(boolean enabled, @NotNull Duration gracePeriod) {
+    public record Cleanup(boolean enabled, @NotNull Duration gracePeriod, @Positive int batchSize) {
     }
 }

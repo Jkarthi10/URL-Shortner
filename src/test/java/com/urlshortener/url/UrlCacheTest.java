@@ -54,6 +54,6 @@ class UrlCacheTest {
                 new AppProperties.Snowflake(0, Instant.parse("2026-01-01T00:00:00Z")),
                 new AppProperties.Cache(Duration.ofHours(24), Duration.ofSeconds(60)),
                 new AppProperties.RateLimit(false, Map.of()),
-                new AppProperties.Cleanup(false, Duration.ofDays(30)));
+                new AppProperties.Cleanup(false, Duration.ofDays(30), 1000));
     }
 }

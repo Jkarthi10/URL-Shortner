@@ -1,0 +1,14 @@
+# Reverse proxy in front of the app.
+#
+# SITE_ADDRESS is a domain (e.g. short.example.com): Caddy gets a Let's Encrypt certificate automatically,
+# serves HTTPS, and redirects HTTP to HTTPS. Point the domain's DNS A record at the server first.
+# SITE_ADDRESS is ":80" (no domain yet): plain HTTP only.
+#
+# Caddy sets X-Forwarded-For / X-Forwarded-Proto. The app trusts them only from private-network peers
+# (this Docker network), so client IPs for rate limiting can't be spoofed and HTTPS is detected for
+# secure cookies and HSTS.
+
+{$SITE_ADDRESS} {
+	encode zstd gzip
+	reverse_proxy app:8080
+}

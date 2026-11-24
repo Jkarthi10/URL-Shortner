@@ -31,6 +31,15 @@ public final class Base62 {
         return new String(buffer, pos, MAX_LENGTH - pos);
     }
 
+    /** Left-pads with '0' to a fixed width, so every generated code has the same length. */
+    public static String encode(long value, int width) {
+        String encoded = encode(value);
+        if (encoded.length() >= width) {
+            return encoded;
+        }
+        return "0".repeat(width - encoded.length()) + encoded;
+    }
+
     public static long decode(String encoded) {
         if (encoded == null || encoded.isEmpty() || encoded.length() > MAX_LENGTH) {
             throw new IllegalArgumentException("Invalid Base62 string: " + encoded);

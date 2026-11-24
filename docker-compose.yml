@@ -17,6 +17,8 @@ services:
       SPRING_DATA_REDIS_PORT: 6379    # container port, not the 6380 host port used for local dev
       APP_BASE_URL: ${APP_BASE_URL:-http://localhost:8080}
       APP_SNOWFLAKE_MACHINE_ID: 1     # each replica needs its own value (0-1023)
+      APP_AUTH_ADMIN_EMAILS: ${ADMIN_EMAILS:-}                         # comma-separated
+      APP_SAFETY_GOOGLE_API_KEY: ${GOOGLE_SAFE_BROWSING_API_KEY:-}     # empty = Safe Browsing off
     depends_on:
       postgres:
         condition: service_healthy
@@ -42,8 +44,9 @@ services:
 
   redis:
     image: redis:7.4-alpine
-    # Pure cache: cap memory and evict the least-recently-used keys when full.
-    # No persistence: losing the cache on restart only costs a few extra DB reads.
+    # Cache, rate-limit buckets and login sessions. Every key has a TTL. Memory is capped, and the
+    # least-recently-used keys are evicted when full. No persistence: a restart costs some extra DB
+    # reads and signs everyone out, which is acceptable here.
     command:
       - redis-server
       - --maxmemory

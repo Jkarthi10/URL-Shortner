@@ -1,6 +1,7 @@
 # Defaults target a local `docker compose up postgres redis`.
 # Every value can be overridden with an environment variable via relaxed binding, e.g.
 #   SPRING_DATASOURCE_URL, SPRING_DATA_REDIS_HOST, APP_BASE_URL, APP_SNOWFLAKE_MACHINE_ID
+# Production settings (no default secrets, secure cookies) live in application-prod.yml.
 
 spring:
   application:
@@ -22,11 +23,25 @@ spring:
       # Short timeouts: if Redis is down we'd rather fall back to PostgreSQL fast than hang redirects.
       timeout: 500ms
       connect-timeout: 500ms
+  session:
+    # Browser sessions live in Redis, so any app instance can serve any signed-in user.
+    timeout: 7d
+    data:
+      redis:
+        namespace: "url-shortener:session"
 
 server:
   port: 8080
-  # Trust X-Forwarded-For only from private-network proxies (e.g. an AWS ALB) when resolving the client IP.
+  # Trust X-Forwarded-For/-Proto only from private-network proxies (AWS ALB, Caddy) when resolving the
+  # client IP and whether the request was HTTPS.
   forward-headers-strategy: native
+  servlet:
+    session:
+      cookie:
+        name: SESSION
+        http-only: true      # JavaScript can't read it, so an XSS bug can't steal the session
+        same-site: lax       # not sent on cross-site POSTs (first line of CSRF defence)
+        secure: false        # true in application-prod.yml (HTTPS only)
 
 management:
   endpoints:
@@ -37,25 +52,79 @@ management:
     health:
       probes:
         enabled: true
+      group:
+        # The load balancer only sends traffic to instances that can reach PostgreSQL. Redis is left out
+        # on purpose: the app keeps serving (more slowly) without it, so it shouldn't be pulled out.
+        readiness:
+          include: readinessState,db
 
 app:
   base-url: http://localhost:8080
   snowflake:
     machine-id: 0                  # MUST be unique per running instance (0-1023)
     epoch: 2026-01-01T00:00:00Z    # never change this after go-live, or IDs could repeat
+  short-code:
+    # Keys the shuffle that makes short codes unguessable. Development value only: production must set
+    # APP_SHORT_CODE_SECRET (application-prod.yml has no default, so the app won't start without it).
+    secret: dev-only-short-code-secret-not-for-production
+  auth:
+    admin-emails: []               # e.g. APP_AUTH_ADMIN_EMAILS=you@example.com,ops@example.com
+    max-api-keys-per-user: 10
   cache:
     ttl: 24h
     negative-ttl: 60s
   rate-limit:
     enabled: true
     buckets:
-      create:                      # POST /api/v1/urls: bursts of 20, then 1 every 5 s (12/min)
-        capacity: 20
-        refill-per-second: 0.2
-      redirect:                    # GET /{code}: bursts of 200, then 50/s
+      create:                      # anonymous POST /api/v1/urls, per IP: bursts of 10, then 3/min
+        capacity: 10
+        refill-per-second: 0.05
+      create-user:                 # signed-in POST /api/v1/urls, per account: bursts of 100, then 60/min
+        capacity: 100
+        refill-per-second: 1
+      redirect:                    # GET /{code}, per IP: bursts of 200, then 50/s
         capacity: 200
         refill-per-second: 50
+      login:                       # per IP: 10 attempts, then 6/min
+        capacity: 10
+        refill-per-second: 0.1
+      login-account:               # per email, from any IP: 5 attempts, then 1/min (stops slow guessing)
+        capacity: 5
+        refill-per-second: 0.0167
+      signup:                      # per IP: 5 accounts, then 1 every 5 min
+        capacity: 5
+        refill-per-second: 0.0033
+      report:                      # per IP: 5 reports, then 1/min
+        capacity: 5
+        refill-per-second: 0.0167
+  safety:
+    google-api-key:                # set APP_SAFETY_GOOGLE_API_KEY to turn on Google Safe Browsing
+    google-api-url: https://safebrowsing.googleapis.com
+    blocked-domains:               # other shorteners: chaining them hides the real destination
+      - bit.ly
+      - tinyurl.com
+      - t.co
+      - goo.gl
+      - ow.ly
+      - is.gd
+      - v.gd
+      - buff.ly
+      - rebrand.ly
+      - cutt.ly
+      - shorturl.at
+      - tiny.cc
+      - rb.gy
+      - t.ly
+      - bl.ink
+      - lnkd.in
+      - s.id
+    rescan:
+      enabled: true
+      cron: "0 15 * * * *"         # hourly, at :15
+      batch-size: 500
+      recheck-after: 7d
   cleanup:
     enabled: true
     cron: "0 0 * * * *"            # hourly
     grace-period: 30d              # expired links answer 410 for 30 days, then they are deleted
+    batch-size: 1000

@@ -1,5 +1,7 @@
 package com.urlshortener.config;
 
+import com.urlshortener.id.IdObfuscator;
+import com.urlshortener.id.ShortCodeGenerator;
 import com.urlshortener.id.SnowflakeIdGenerator;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -22,6 +24,11 @@ public class AppConfig {
     @Bean
     SnowflakeIdGenerator snowflakeIdGenerator(AppProperties properties) {
         return new SnowflakeIdGenerator(properties.snowflake().machineId(), properties.snowflake().epoch());
+    }
+
+    @Bean
+    ShortCodeGenerator shortCodeGenerator(SnowflakeIdGenerator ids, ShortCodeProperties properties) {
+        return new ShortCodeGenerator(ids, new IdObfuscator(properties.secret()));
     }
 
     /** Loaded once; Spring Data Redis runs it with EVALSHA and falls back to EVAL on a cache miss. */

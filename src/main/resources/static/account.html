@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex">
+  <title>My links · URL Shortener</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/assets/app.css">
+  <script type="module" src="/assets/account.js"></script>
+</head>
+<body>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="/">
+        <img src="/favicon.svg" alt="" width="28" height="28">
+        <span>URL Shortener</span>
+      </a>
+      <nav class="nav" id="site-nav" aria-label="Account"></nav>
+    </div>
+  </header>
+
+  <main class="container" id="account" hidden>
+    <div class="page-head">
+      <div>
+        <h1>My links</h1>
+        <p class="hint" id="link-count"></p>
+      </div>
+      <a class="btn btn-primary" href="/">New link</a>
+    </div>
+
+    <div class="alert" id="links-alert" role="alert" hidden></div>
+    <p class="empty" id="links-empty" hidden>You haven't created any links while signed in yet. <a href="/">Shorten one</a>.</p>
+    <ul class="item-list" id="links"></ul>
+    <button class="btn btn-secondary btn-block" type="button" id="load-more" hidden>Load more</button>
+
+    <section class="section" aria-labelledby="keys-title">
+      <h2 id="keys-title">API keys</h2>
+      <p class="hint">Use a key to create and manage links from scripts. Keys act as you, so keep them secret. You can revoke a key at any time.</p>
+
+      <form class="inline-form" id="key-form" novalidate>
+        <label class="visually-hidden" for="key-name">Key name</label>
+        <input id="key-name" name="name" type="text" maxlength="64" placeholder="Key name, e.g. CI pipeline" autocomplete="off">
+        <button class="btn btn-secondary" type="submit" id="key-submit">Create key</button>
+      </form>
+      <p class="field-error" id="key-error" hidden></p>
+
+      <div class="secret-box" id="new-key" hidden>
+        <p><strong>Copy your new key now.</strong> For your security it's stored only as a hash, so you won't see it again.</p>
+        <div class="secret-row">
+          <code id="new-key-value"></code>
+          <button class="btn btn-secondary btn-sm" type="button" id="new-key-copy">Copy</button>
+        </div>
+      </div>
+
+      <ul class="item-list" id="keys"></ul>
+      <p class="empty" id="keys-empty" hidden>No API keys yet.</p>
+
+      <details class="usage">
+        <summary>How to use a key</summary>
+        <pre class="code-block"><code id="usage-example"></code></pre>
+      </details>
+    </section>
+
+    <section class="section" id="admin" hidden aria-labelledby="admin-title">
+      <h2 id="admin-title">Moderation <span class="tag">admin</span></h2>
+      <p class="hint">Open reports from visitors. Disabling a link stops it redirecting everywhere immediately and closes its reports.</p>
+
+      <ul class="item-list" id="reports"></ul>
+      <p class="empty" id="reports-empty" hidden>No open reports.</p>
+
+      <h3 class="subhead">Disable or enable any link</h3>
+      <form class="moderate-form" id="moderate-form" novalidate>
+        <input id="moderate-link" type="text" placeholder="Short link or code" aria-label="Short link or code" autocomplete="off">
+        <input id="moderate-reason" type="text" maxlength="255" placeholder="Reason (shown in logs)" aria-label="Reason">
+        <div class="moderate-actions">
+          <button class="btn btn-danger" type="submit" data-action="disable">Disable</button>
+          <button class="btn btn-secondary" type="button" id="enable-btn">Enable</button>
+        </div>
+      </form>
+      <p class="hint" id="moderate-result" role="status"></p>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <span>Java 21 · Spring Boot · PostgreSQL · Redis · Docker</span>
+      <a href="/report.html">Report a link</a>
+    </div>
+  </footer>
+</body>
+</html>

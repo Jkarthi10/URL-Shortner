@@ -3,8 +3,6 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta http-equiv="Content-Security-Policy"
-        content="default-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'">
   <meta name="description" content="Shorten long links, with custom aliases, expiring links and fast Redis-cached redirects.">
   <title>URL Shortener</title>
   <link rel="icon" href="/favicon.svg" type="image/svg+xml">
@@ -18,6 +16,7 @@
         <img src="/favicon.svg" alt="" width="28" height="28">
         <span>URL Shortener</span>
       </a>
+      <nav class="nav" id="site-nav" aria-label="Account"></nav>
     </div>
   </header>
 
@@ -97,12 +96,14 @@
 
         <div class="alert" id="form-alert" role="alert" hidden></div>
         <p class="quota" id="quota" hidden></p>
+        <p class="hint owner-hint" id="owner-hint" hidden></p>
       </form>
     </section>
 
     <section class="card result" id="result" hidden aria-live="polite" aria-label="Your short link">
       <div class="result-head">
         <span class="result-label">Your short link is ready</span>
+        <a class="result-manage" id="result-manage" href="/account.html" hidden>Manage in My links →</a>
       </div>
       <div class="result-row">
         <a id="result-link" class="short-link" href="/" target="_blank" rel="noopener noreferrer"></a>
@@ -135,22 +136,25 @@
 
     <section class="features" aria-label="How it works">
       <article class="feature">
-        <h3>Snowflake IDs</h3>
-        <p>Codes come from 64-bit time-ordered IDs, Base62-encoded. Unique across servers with no coordination.</p>
+        <h3>Unguessable codes</h3>
+        <p>Codes come from 64-bit Snowflake IDs, shuffled with a secret key, so nobody can walk through other people's links.</p>
       </article>
       <article class="feature">
         <h3>Redis cache</h3>
         <p>Redirects are served from Redis (cache-aside), with PostgreSQL as the source of truth.</p>
       </article>
       <article class="feature">
-        <h3>Rate limited</h3>
-        <p>A token bucket in Redis allows short bursts, then answers HTTP 429 with a retry time.</p>
+        <h3>Abuse protection</h3>
+        <p>Rate limits, Google Safe Browsing checks, a shortener blocklist, and a way to report bad links.</p>
       </article>
     </section>
   </main>
 
   <footer class="site-footer">
-    <div class="container">Java 21 · Spring Boot · PostgreSQL · Redis · Docker</div>
+    <div class="container footer-inner">
+      <span>Java 21 · Spring Boot · PostgreSQL · Redis · Docker</span>
+      <a href="/report.html">Report a link</a>
+    </div>
   </footer>
 
   <div class="toast" id="toast" role="status" aria-live="polite" hidden></div>

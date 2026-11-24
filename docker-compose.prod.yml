@@ -1,0 +1,54 @@
+# Production on a single server (e.g. one EC2 instance), layered on top of docker-compose.yml:
+#
+#   cp .env.example .env      # then fill in real values
+#   docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
+#
+# What changes compared with local development:
+#   - Caddy is the only thing reachable from the internet (ports 80/443). It gets and renews a free
+#     HTTPS certificate for SITE_ADDRESS and redirects HTTP to HTTPS.
+#   - The app runs with the "prod" profile: secure cookies, and no default secrets. A missing value in
+#     .env stops startup with an error instead of falling back to a development default.
+#   - PostgreSQL and Redis are no longer published on host ports.
+#   - Everything restarts automatically after a crash or a server reboot.
+
+services:
+  app:
+    environment:
+      SPRING_PROFILES_ACTIVE: prod
+      SPRING_DATASOURCE_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      APP_BASE_URL: ${APP_BASE_URL:?set APP_BASE_URL in .env, e.g. https://short.example.com}
+      APP_SHORT_CODE_SECRET: ${APP_SHORT_CODE_SECRET:?set APP_SHORT_CODE_SECRET in .env (at least 32 random characters)}
+      JAVA_TOOL_OPTIONS: "-XX:MaxRAMPercentage=75 -XX:+ExitOnOutOfMemoryError"
+    ports: !reset []
+    mem_limit: 768m              # without a limit the JVM sizes its heap from the whole server's RAM
+    restart: unless-stopped
+
+  postgres:
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+    ports: !reset []
+    restart: unless-stopped
+
+  redis:
+    ports: !reset []
+    restart: unless-stopped
+
+  caddy:
+    image: caddy:2-alpine
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"            # HTTP/3
+    environment:
+      SITE_ADDRESS: ${SITE_ADDRESS:-:80}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data         # certificates: keep them, or Let's Encrypt rate limits can bite
+      - caddy-config:/config
+    depends_on:
+      - app
+    restart: unless-stopped
+
+volumes:
+  caddy-data:
+  caddy-config:

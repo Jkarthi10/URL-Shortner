@@ -1,0 +1,22 @@
+# Production profile: SPRING_PROFILES_ACTIVE=prod
+#
+# Secrets come from the environment (on AWS ECS: task-definition "secrets" backed by Secrets Manager;
+# on a single server: the .env file read by docker-compose.prod.yml). Nothing here has a default, so a
+# missing secret stops the app at startup instead of silently running with a development value.
+
+spring:
+  datasource:
+    url: ${SPRING_DATASOURCE_URL}
+    username: ${SPRING_DATASOURCE_USERNAME}
+    password: ${SPRING_DATASOURCE_PASSWORD}
+
+server:
+  servlet:
+    session:
+      cookie:
+        secure: true   # session cookie only travels over HTTPS
+
+app:
+  base-url: ${APP_BASE_URL}
+  short-code:
+    secret: ${APP_SHORT_CODE_SECRET}

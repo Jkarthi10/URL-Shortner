@@ -1,11 +1,17 @@
 package com.urlshortener.web;
 
+import com.urlshortener.common.ApiException;
 import com.urlshortener.ratelimit.RateLimitExceededException;
 import com.urlshortener.url.AliasUnavailableException;
 import com.urlshortener.url.InvalidUrlRequestException;
+import com.urlshortener.url.ShortUrlDisabledException;
 import com.urlshortener.url.ShortUrlExpiredException;
 import com.urlshortener.url.ShortUrlNotFoundException;
 import jakarta.servlet.http.HttpServletRequest;
+import org.springframework.security.access.AccessDeniedException;
+import org.springframework.security.authentication.BadCredentialsException;
+import org.springframework.security.core.AuthenticationException;
+import org.springframework.security.web.csrf.CsrfException;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.HttpStatusCode;
@@ -60,6 +66,45 @@ public class GlobalExceptionHandler extends ResponseEntityExceptionHandler {
                 ? htmlPage(response, HttpStatus.GONE, "This link has expired",
                         "Whoever created it set an expiry date, so it no longer redirects anywhere.")
                 : response.body(problem(HttpStatus.GONE, "Short URL expired", e.getMessage()));
+    }
+
+    @ExceptionHandler(ShortUrlDisabledException.class)
+    ResponseEntity<Object> handleDisabled(ShortUrlDisabledException e, HttpServletRequest request) {
+        ResponseEntity.BodyBuilder response = ResponseEntity.status(HttpStatus.GONE);
+        return wantsHtml(request)
+                ? htmlPage(response, HttpStatus.GONE, "This link has been disabled",
+                        "It was reported or detected as unsafe, so it no longer redirects anywhere.")
+                : response.body(problem(HttpStatus.GONE, "Short URL disabled", e.getMessage()));
+    }
+
+    /** Errors the client can act on (validation, ownership, conflicts), each carrying its own status. */
+    @ExceptionHandler(ApiException.class)
+    ResponseEntity<ProblemDetail> handleApiException(ApiException e) {
+        return ResponseEntity.status(e.status()).body(problem(e.status(), e.title(), e.getMessage()));
+    }
+
+    /** 401: wrong password, bad API key, or not signed in. */
+    @ExceptionHandler(AuthenticationException.class)
+    ResponseEntity<ProblemDetail> handleUnauthenticated(AuthenticationException e, HttpServletRequest request) {
+        String detail;
+        if (request.getHeader(HttpHeaders.AUTHORIZATION) != null) {
+            detail = e.getMessage();
+        } else if (e instanceof BadCredentialsException) {
+            detail = "Invalid email or password."; // never say which one was wrong
+        } else {
+            detail = "Sign in to do this.";
+        }
+        return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
+                .body(problem(HttpStatus.UNAUTHORIZED, "Unauthorized", detail));
+    }
+
+    /** 403: signed in but not allowed (e.g. not an admin), or a missing/invalid CSRF token. */
+    @ExceptionHandler(AccessDeniedException.class)
+    ResponseEntity<ProblemDetail> handleAccessDenied(AccessDeniedException e) {
+        String detail = e instanceof CsrfException
+                ? "Missing or invalid CSRF token. Reload the page and try again."
+                : "You don't have permission to do this.";
+        return ResponseEntity.status(HttpStatus.FORBIDDEN).body(problem(HttpStatus.FORBIDDEN, "Forbidden", detail));
     }
 
     @ExceptionHandler(RateLimitExceededException.class)

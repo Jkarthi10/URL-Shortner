@@ -1,16 +1,23 @@
 # URL Shortener
 
 A URL shortener built with **Java 21, Spring Boot 4, PostgreSQL and Redis**, packaged with **Docker Compose**.
-It uses Snowflake IDs for short codes, a Redis cache-aside layer for redirects, a distributed token-bucket rate
-limiter, custom aliases, link expiry, and a choice of 301 or 302 redirects. It ships with a web UI and a REST API.
+
+- Unguessable short codes, made from Snowflake IDs that are scrambled with a secret key.
+- Redirects cached in Redis (cache-aside).
+- A distributed token-bucket rate limiter.
+- Accounts with Redis-backed sessions, personal API keys, and link ownership.
+- Abuse protection: Google Safe Browsing checks, a blocklist of other shorteners, visitor reports, and an
+  admin kill switch.
+- Custom aliases, expiring links, and a choice of 301 or 302 redirects.
+- A web UI and a REST API, served by the same app.
 
 ![Web UI: shorten form with options, the created short link, and a list of recent links](docs/screenshot.png)
 
 ```
 POST /api/v1/urls  {"longUrl": "https://example.com/a/very/long/path"}
-  -> 201 {"shortUrl": "http://localhost:8080/8CKnK2f2X6", ...}
+  -> 201 {"shortUrl": "http://localhost:8080/1m0G7qURoij", ...}
 
-GET /8CKnK2f2X6
+GET /1m0G7qURoij
   -> 302 Location: https://example.com/a/very/long/path
 ```
 
@@ -21,6 +28,8 @@ GET /8CKnK2f2X6
 - [API](#api)
 - [Architecture](#architecture)
 - [Design decisions](#design-decisions)
+- [Security](#security)
+- [Deployment](#deployment)
 - [Testing](#testing)
 - [Configuration](#configuration)
 - [Project layout](#project-layout)
@@ -31,7 +40,7 @@ GET /8CKnK2f2X6
 Requires Docker. Nothing else needs to be installed.
 
 ```bash
-docker compose up --build
+ADMIN_EMAILS=you@example.com docker compose up --build
 ```
 
 | Service    | Address                                  |
@@ -42,7 +51,8 @@ docker compose up --build
 | PostgreSQL | `localhost:5433` (user/pass `shortener`) |
 | Redis      | `localhost:6380`                         |
 
-PostgreSQL and Redis are published on 5433 and 6380 so they don't clash with local installs.
+Sign up with the email you put in `ADMIN_EMAILS` to get the admin role. PostgreSQL and Redis are published on
+5433 and 6380 so they don't clash with local installs.
 
 **Run the app from your IDE instead:** start only the dependencies with `docker compose up -d postgres redis`,
 then run `./mvnw spring-boot:run`. Alternatively, `./mvnw spring-boot:test-run` starts throwaway containers
@@ -51,7 +61,7 @@ through Testcontainers.
 ### Try it
 
 ```bash
-# Shorten a URL
+# Shorten a URL anonymously (no account needed)
 curl -s -X POST localhost:8080/api/v1/urls -H 'Content-Type: application/json' \
   -d '{"longUrl": "https://github.com/spring-projects/spring-boot"}'
 
@@ -59,34 +69,56 @@ curl -s -X POST localhost:8080/api/v1/urls -H 'Content-Type: application/json' \
 curl -sI localhost:8080/<shortCode>
 curl -sI localhost:8080/<shortCode>
 
-# Custom alias with a permanent (301) redirect
-curl -s -X POST localhost:8080/api/v1/urls -H 'Content-Type: application/json' \
-  -d '{"longUrl": "https://example.com/docs", "customAlias": "my-docs", "redirectType": "PERMANENT"}'
-
-# A link that expires (answers 410 Gone afterwards)
-curl -s -X POST localhost:8080/api/v1/urls -H 'Content-Type: application/json' \
+# With an API key (create one under "My links" in the UI), the link belongs to you
+curl -s -X POST localhost:8080/api/v1/urls -H "Authorization: Bearer usk_..." \
+  -H 'Content-Type: application/json' \
   -d '{"longUrl": "https://example.com/sale", "customAlias": "flash-sale", "expiresAt": "2030-01-01T00:00:00Z"}'
-
-# Inspect the cache
-docker compose exec redis redis-cli --scan --pattern 'url:*'
+curl -s localhost:8080/api/v1/me/urls -H "Authorization: Bearer usk_..."
 ```
+
+## Web UI
+
+| Page | What it does |
+|------|--------------|
+| `/` | Shorten a link: custom alias, expiry presets or a date picker, 301 or 302. Shows the rate limit as it changes and a `Retry-After` countdown on 429. Recent links are kept in `localStorage`. |
+| `/login.html` | Log in or sign up. |
+| `/account.html` | **My links**: list, copy, change destination or expiry, delete. **API keys**: create (shown once), revoke. **Moderation** (admins only): open reports, disable or enable any link. |
+| `/report.html` | Anyone can report a phishing, malware or spam link. |
+
+People who open a dead link in a browser see a readable page ("Link not found", "This link has expired",
+"This link has been disabled") with the correct 404 or 410 status. API clients get JSON for the same request.
+The choice depends on `Accept: text/html`, and paths under `/api` always return JSON.
+
+**How it's built.** Plain HTML, CSS and ES-module JavaScript in
+[src/main/resources/static](src/main/resources/static), served by Spring Boot. There is no build step and no
+npm, so the UI ships in the same jar and Docker image as the API. Server data is only ever written with
+`textContent`, never `innerHTML`, and only `http(s)` URLs are turned into links. The redirect route is
+`/{code:[A-Za-z0-9_-]+}`; codes never contain a dot, so `/index.html` and `/assets/app.js` go to the static
+file handler and never touch Redis or PostgreSQL.
+
+![My links page: a link with Copy, Edit and Delete, and a newly created API key shown once](docs/screenshot-account.png)
 
 ## API
 
-| Method | Path                   | Description                    | Success | Errors                    |
-|--------|------------------------|--------------------------------|---------|---------------------------|
-| POST   | `/api/v1/urls`         | Create a short URL             | 201     | 400, 409, 429             |
-| GET    | `/api/v1/urls/{code}`  | Link details                   | 200     | 404                       |
-| GET    | `/{code}`              | Redirect to the long URL       | 301/302 | 404, 410, 429             |
+| Method | Path | Who | Description |
+|--------|------|-----|-------------|
+| POST   | `/api/v1/urls` | anyone | Create a short URL. Signed-in callers own the link |
+| GET    | `/api/v1/urls/{code}` | anyone | Link details, including `status`: `ACTIVE`, `EXPIRED` or `DISABLED` |
+| PATCH  | `/api/v1/urls/{code}` | owner, admin | Change `longUrl` (302 links only), `expiresAt`, or `removeExpiry` |
+| DELETE | `/api/v1/urls/{code}` | owner, admin | Delete a link |
+| GET    | `/{code}` | anyone | Redirect (301/302); 404, 410 (expired or disabled), 429 |
+| POST   | `/api/v1/auth/signup` · `/login` · `/logout` | anyone | Session-based auth for the web UI. Returns a CSRF token |
+| GET    | `/api/v1/auth/session` | anyone | Am I signed in? Always 200 |
+| GET    | `/api/v1/me/urls?page=&size=` | signed in | My links, newest first |
+| GET/POST/DELETE | `/api/v1/me/api-keys[/{id}]` | signed in, browser session only | List, create or revoke API keys |
+| POST   | `/api/v1/reports` | anyone | Report a link: `{link, reason: PHISHING/MALWARE/SPAM/OTHER, details}` |
+| GET    | `/api/v1/admin/reports` | admin | Open reports, with each link's current state |
+| POST   | `/api/v1/admin/reports/{id}/dismiss` | admin | Close a report without acting on it |
+| POST   | `/api/v1/admin/urls/{code}/disable` · `/enable` | admin | Kill switch |
 
-**Create request**
-
-| Field          | Required | Notes                                                             |
-|----------------|----------|-------------------------------------------------------------------|
-| `longUrl`      | yes      | Absolute `http`/`https` URL, at most 2048 characters               |
-| `customAlias`  | no       | 3-32 characters from `A-Z a-z 0-9 - _`. Case-sensitive             |
-| `expiresAt`    | no       | ISO-8601 instant in the future                                     |
-| `redirectType` | no       | `TEMPORARY` (302, default) or `PERMANENT` (301). A permanent link cannot expire |
+**Create request:** `longUrl` (required, absolute http/https, at most 2048 characters); `customAlias` (3-32 of
+`A-Z a-z 0-9 - _`); `expiresAt` (ISO-8601, in the future); `redirectType` (`TEMPORARY` = 302, the default, or
+`PERMANENT` = 301, which cannot expire).
 
 Errors use [RFC 9457 Problem Details](https://www.rfc-editor.org/rfc/rfc9457):
 
@@ -94,72 +126,48 @@ Errors use [RFC 9457 Problem Details](https://www.rfc-editor.org/rfc/rfc9457):
 {"status": 409, "title": "Alias unavailable", "detail": "Alias 'my-docs' is not available: already taken", "instance": "/api/v1/urls"}
 ```
 
+IDs in JSON (users, keys, reports) are strings, because 64-bit Snowflake IDs lose digits as JavaScript numbers.
 Rate-limited endpoints return `X-RateLimit-Limit` and `X-RateLimit-Remaining`, plus `Retry-After` on a 429.
-
-## Web UI
-
-Open http://localhost:8080 to:
-
-- Shorten a link. A missing `https://` is added for you.
-- Set a custom alias, an expiry (presets or a date picker), and the redirect type. Choosing **301 Permanent**
-  turns off expiry, matching the server's rule.
-- Copy the short link with one click.
-- See errors next to the field they belong to: a taken alias (409), an invalid URL (400), or field validation
-  messages.
-- See the rate limit as it changes: remaining creations come from the `X-RateLimit-*` headers, and on a 429 the
-  Shorten button stays disabled while a `Retry-After` countdown runs.
-- Find recent links again. They're kept in `localStorage` and show expiry badges.
-- Use it on a phone, in light or dark mode, with a keyboard or a screen reader.
-
-People who open a dead short link in a browser see a proper page ("Link not found", "This link has expired",
-"Slow down") with the correct 404, 410 or 429 status, instead of raw JSON. API clients still get JSON problem
-details. The choice depends on the `Accept: text/html` header, and paths under `/api` always return JSON.
-
-**How it's built.** Plain HTML, CSS and JavaScript in
-[src/main/resources/static](src/main/resources/static), served by Spring Boot. There is no build step and no
-npm, so the UI ships in the same jar and Docker image as the API.
-
-- The redirect route is `/{code:[A-Za-z0-9_-]+}`. Short codes never contain a dot, so `/index.html` and
-  `/assets/app.js` fall through to the static file handler and never touch Redis or PostgreSQL.
-- Server data is only ever written with `textContent`, never `innerHTML`. Links are rendered only if they are
-  `http(s)`, and a Content Security Policy allows scripts from the same origin only. Together these block
-  script injection through a malicious long URL.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    B[Browser UI] -->|POST /api/v1/urls| A[Spring Boot app]
-    C[Clicks / API clients] -->|GET /code| A
-    A -->|token bucket, Lua| R[(Redis)]
-    A -->|cache-aside reads| R
+    B[Browser UI] -->|session cookie + CSRF token| A[Spring Boot app]
+    S[Scripts] -->|Bearer API key| A
+    C[Clicks] -->|GET /code| A
+    A -->|cache, rate limits, sessions, locks| R[(Redis)]
     A -->|source of truth| P[(PostgreSQL)]
+    A -.->|URL reputation| G[Google Safe Browsing]
     F[Flyway] -->|migrations| P
 ```
 
-Each instance is stateless. Redis holds shared cache and rate-limit state, so any number of instances can run
-behind a load balancer as long as each one has a unique Snowflake machine ID.
+Each instance is stateless. Redis holds the shared cache, rate-limit buckets, sessions and job locks, so any
+number of instances can run behind a load balancer as long as each one has a unique Snowflake machine ID.
 
 ## Design decisions
 
-### Short codes: Snowflake IDs + Base62
+### Short codes: Snowflake IDs, scrambled, then Base62
 
 ```
-| 1 bit unused | 41 bits: ms since 2026-01-01 | 10 bits: machine ID | 12 bits: sequence |
+id   = | 1 bit unused | 41 bits: ms since 2026-01-01 | 10 bits: machine ID | 12 bits: sequence |
+code = Base62( FeistelCipher_secret(id) ), padded to 11 characters
 ```
 
 - **Unique without coordination.** Each instance gets a machine ID (0-1023) and can issue 4096 IDs per
-  millisecond with no database round-trip and no locking across instances.
-- **Collision-free.** Hashing the long URL (MD5 or SHA, then truncating) can collide. Random codes need a
+  millisecond, with no database round-trip and no locking across instances.
+- **Collision-free.** Hashing the long URL (MD5 or SHA, then truncating) can collide, and random codes need a
   check-then-retry loop. A Snowflake ID never repeats.
-- **Time-ordered.** Primary keys arrive roughly in order, which keeps PostgreSQL B-tree inserts append-only.
-- **Short.** Base62 (`0-9a-zA-Z`) is URL-safe without escaping. With a recent custom epoch, today's IDs encode
-  to 10 characters, and they never exceed 11.
-- **Clock safety.** If the clock steps backwards by up to 5 ms (for example an NTP correction), the generator
-  waits it out. A larger jump makes it fail fast instead of risking duplicate IDs.
-
-The trade-off: codes are sequential and therefore guessable. Use a custom alias if that matters, or see the
-roadmap.
+- **Unguessable.** Raw Snowflake IDs count upwards, so publishing them lets anyone walk to the links created
+  just before and after theirs (private documents, invite links). Each ID is therefore put through a 4-round
+  Feistel cipher keyed with HMAC-SHA256 ([IdObfuscator](src/main/java/com/urlshortener/id/IdObfuscator.java)).
+  Because the cipher is a *bijection*, codes stay unique with no extra checks, but consecutive IDs give
+  unrelated codes (`9TAECWVGSd5`, then `2XoNtDh7Fhq`). *Cycle walking* keeps the output within 63 bits.
+- **Database-friendly.** PostgreSQL still stores the time-ordered ID as the primary key, so B-tree inserts stay
+  append-only. Only the public code is scrambled.
+- **Fixed length.** Every generated code is exactly 11 Base62 characters, which are URL-safe without escaping.
+- **Clock safety.** A backwards clock step of up to 5 ms (for example an NTP correction) is waited out. A
+  larger jump fails fast instead of risking duplicate IDs.
 
 ### Cache-aside for redirects
 
@@ -169,71 +177,62 @@ sequenceDiagram
     participant A as App
     participant R as Redis
     participant P as PostgreSQL
-    C->>A: GET /8CKnK2f2X6
-    A->>R: GET url:8CKnK2f2X6
+    C->>A: GET /1m0G7qURoij
+    A->>R: GET url:1m0G7qURoij
     alt cache hit
         R-->>A: T|-|https://...
     else cache miss
         R-->>A: nil
         A->>P: SELECT ... WHERE short_code = ?
         P-->>A: row
-        A->>R: SET url:8CKnK2f2X6 ... EX ttl
+        A->>R: SET url:1m0G7qURoij ... EX ttl
     end
     A-->>C: 302 Location: https://...  (X-Cache: HIT/MISS)
 ```
 
-- **Negative caching.** Unknown codes are cached as `!` for 60 s, so scanners hammering random codes don't
-  reach PostgreSQL. Creating an alias evicts any negative entry for it.
-- **TTL never outlives the link.** The cache TTL is `min(24h, time until expiry)`, so Redis can't serve an
-  expired link.
-- **TTL jitter (±10%).** Entries cached at the same moment don't all expire together and cause a burst of
-  database reads.
-- **Redis is optional at runtime.** Every Redis error is logged and treated as a cache miss, so if Redis goes
-  down, redirects are served from PostgreSQL, just more slowly.
-- **Malformed codes are rejected first.** Requests such as `/favicon.ico` return 404 before touching Redis or
-  PostgreSQL.
+- **Negative caching.** Unknown codes are cached as `!` for 60 s, so scanners don't reach PostgreSQL.
+- **TTL never outlives the link.** The cache TTL is `min(24h ±10% jitter, time until expiry)`.
+- **Delayed double delete.** When a link is edited, deleted or disabled, its cache entry is evicted
+  immediately and again 2 s later. This closes the classic cache-aside race where a read that started before
+  the change writes the stale value back into Redis. For a link just disabled as phishing, that stale copy
+  could otherwise keep redirecting for 24 hours.
+- **Disabled and expired links are never cached.**
+- **Redis is optional at runtime.** Every Redis error is treated as a cache miss, so redirects keep working
+  from PostgreSQL, just more slowly.
 
 ### Redis usage
 
-| Key pattern           | Type   | TTL                                    | Purpose                    |
-|-----------------------|--------|----------------------------------------|----------------------------|
-| `url:{code}`          | String | 24h ±10%, capped at the link's expiry  | Redirect target            |
-| `url:{code}` = `!`    | String | 60 s                                   | Negative cache (not found) |
-| `rate:{bucket}:{ip}`  | Hash   | Time for the bucket to refill to full  | Token bucket state         |
+| Key pattern | Type | TTL | Purpose |
+|-------------|------|-----|---------|
+| `url:{code}` | String | 24h ±10%, capped at the link's expiry | Redirect target |
+| `url:{code}` = `!` | String | 60 s | Negative cache |
+| `rate:{bucket}:{ip}` / `rate:{bucket}:user:{id}` | Hash | Time for the bucket to refill to full | Token bucket |
+| `url-shortener:session:*` | Hash | 7 days, sliding | Browser sessions (Spring Session) |
+| `lock:{job}` | String | Job-specific | "Only one instance runs this" for scheduled jobs |
 
-Redis runs as a pure cache with `maxmemory 128mb` and the `allkeys-lru` eviction policy, and with persistence
-turned off. Losing it costs only a few extra database reads. `allkeys-lfu` is a reasonable alternative if a
-small set of viral links should survive bursts of one-off lookups. `noeviction`, the Redis default, would make
-writes fail once memory is full, which is the wrong behaviour for a cache.
+Redis runs with `maxmemory 128mb`, the `allkeys-lru` eviction policy, and no persistence. Every key has a TTL.
+A restart costs some extra database reads and signs users out. A large deployment would give sessions their
+own Redis instance, so that cache pressure can never evict them.
 
 ### Rate limiting: a token bucket in Redis
 
-Each `@RateLimited("bucket")` endpoint gets a bucket per client IP:
+| Bucket | Endpoint | Keyed by | Burst | Sustained |
+|--------|----------|----------|-------|-----------|
+| `create` | `POST /api/v1/urls`, anonymous | IP | 10 | 3/min |
+| `create-user` | `POST /api/v1/urls`, signed in | account | 100 | 60/min |
+| `redirect` | `GET /{code}` | IP | 200 | 50/s |
+| `login` | `POST /api/v1/auth/login` | IP | 10 | 6/min |
+| `login-account` | `POST /api/v1/auth/login` | email, from any IP | 5 | 1/min |
+| `signup` / `report` | sign-up / reports | IP | 5 | 1 per 5 min / 1/min |
 
-| Bucket     | Endpoint             | Burst | Sustained rate |
-|------------|----------------------|-------|----------------|
-| `create`   | `POST /api/v1/urls`  | 20    | 12/min         |
-| `redirect` | `GET /{code}`        | 200   | 50/s           |
-
-- **Atomic.** The refill, check and consume steps run in a single Lua script
-  ([token_bucket.lua](src/main/resources/scripts/token_bucket.lua)). Separate `GET` and `SET` calls would let
-  two instances spend the same token.
-- **One clock.** The script uses Redis `TIME`, so clock skew between app instances can't mint extra tokens.
-- **Bounded memory.** Each bucket key expires once it would be full again, so only active clients occupy
-  memory.
-- **Fails open.** If Redis is unreachable, requests are allowed rather than taking the service down.
-- **Trustworthy client IPs.** With `server.forward-headers-strategy=native`, `X-Forwarded-For` is honoured only
-  from private-network proxies such as an AWS ALB, so clients can't spoof their IP to reset their bucket.
-
-A token bucket was chosen over a fixed window because it allows short bursts while enforcing an average rate,
-and because it has no boundary spike where a client gets twice the limit around a window edge.
-
-### Custom aliases
-
-- 3-32 characters from `[A-Za-z0-9_-]`, case-sensitive.
-- Reserved words such as `api` and `actuator` are rejected so aliases can't shadow the service's own endpoints.
-- A taken alias returns `409 Conflict`. The check is backed by a unique constraint, so two concurrent requests
-  for the same alias can't both succeed.
+- **Atomic.** Refill, check and consume run in one Lua script
+  ([token_bucket.lua](src/main/resources/scripts/token_bucket.lua)), timed by Redis `TIME`, so instances
+  can't double-spend tokens and clock skew between instances can't mint new ones.
+- **Accounts are limited per account, not per IP.** That gives them a bigger allowance, and they can't escape
+  the limit by switching IPs. The per-email login bucket stops slow password guessing spread across many IPs.
+- **Fails open.** If Redis is down, requests are allowed rather than taking the service down.
+- **Trustworthy client IPs.** `X-Forwarded-For` is only honoured from private-network proxies (an AWS ALB, or
+  Caddy), so clients can't fake their IP.
 
 ### 301 vs 302
 
@@ -242,18 +241,68 @@ and because it has no boundary spike where a client gets twice the limit around 
 | Browser caching    | Cached (`max-age` = 1 year)           | `Cache-Control: no-store`               |
 | Repeat clicks      | Never reach the server                | Every click hits the server             |
 | Click analytics    | Lost after the first visit            | Accurate                                |
-| Can expire or change | No: browsers keep the old redirect  | Yes                                     |
-| Server load        | Lower                                 | Higher, which Redis absorbs             |
+| Can expire, change or be disabled | No: browsers keep the old redirect | Yes                    |
 
-Because of this, `PERMANENT` combined with `expiresAt` is rejected with a 400. The database enforces the same
-rule with a `CHECK` constraint.
+So a `PERMANENT` link can't have an expiry date (the database also enforces this with a `CHECK` constraint),
+and its destination can't be edited.
 
-### Link expiry
+### Link expiry and cleanup
 
-- **Lazy enforcement.** Every redirect checks `expiresAt`. An expired link returns `410 Gone` (not 404),
-  which tells clients the link existed.
-- **Scheduled purge.** An hourly job deletes links that have been expired for more than 30 days. A partial
-  index on `expires_at` keeps the query cheap.
+- **Lazy enforcement.** Every redirect checks `expiresAt`. An expired link answers `410 Gone`.
+- **Batched purge.** An hourly job deletes links that have been expired for more than 30 days, 1000 rows per
+  transaction, so a large backlog never becomes one huge, lock-heavy `DELETE`.
+- **One instance at a time.** Scheduled jobs take a Redis lock (`SET NX PX` + a token-checked Lua release),
+  so with N instances the job runs once, not N times. If the holder crashes, the lock expires.
+
+## Security
+
+| Threat | Defence |
+|--------|---------|
+| Enumerating other people's links | Codes are Snowflake IDs scrambled with a secret key, so neighbouring codes are unrelated |
+| Stolen database | Passwords hashed with BCrypt (`{bcrypt}` prefix, so the algorithm can be upgraded later). API keys stored only as SHA-256 hashes and shown once. Fine for 256-bit random keys, unlike passwords |
+| Password guessing | Login is rate-limited per IP and per account. The error is always "Invalid email or password", and unknown emails take as long as wrong passwords |
+| Session theft or fixation | Session cookie is `HttpOnly; SameSite=Lax` (and `Secure` in production). The session id and CSRF token are rotated at login. Sessions live in Redis and can be revoked server-side |
+| CSRF | A token is required on state-changing requests that carry a session cookie. Requests without a session (anonymous) or with an API key (browsers never attach one by themselves) are exempt, so `curl` keeps working. JSON-only endpoints add a second layer |
+| A leaked API key | Revocable at any time, and it can't mint new keys (key management needs a browser session). An invalid key gets 401 rather than silently falling back to anonymous |
+| XSS / clickjacking | `Content-Security-Policy: default-src 'self'; frame-ancestors 'none'`, `X-Frame-Options: DENY`, `nosniff`, and HSTS over HTTPS. The UI never uses `innerHTML` with server data |
+| Phishing and malware links | Google Safe Browsing check at creation and on edit, plus an hourly re-scan, because a safe site can turn malicious later. Other shorteners are blocked, since chaining them hides the real destination. Visitors can report links. Admins disable a link everywhere at once, and the cache entry is evicted twice |
+| Bait-and-switch | Changing a link's destination runs the same safety checks. Disabled links can't be edited by their owner |
+| Running with development secrets | The `prod` profile has no default secrets, so a missing value stops startup |
+
+Safe Browsing is optional: without `APP_SAFETY_GOOGLE_API_KEY` the blocklist still applies, and a warning is
+logged at startup. If the API is unreachable, new links are accepted but left unchecked, and the re-scan job
+checks them first (fail open, like the cache and rate limiter). The free Safe Browsing API is for
+non-commercial use; a commercial service would use Google's Web Risk API.
+
+## Deployment
+
+### One server (for example a single EC2 instance), with HTTPS
+
+[docker-compose.prod.yml](docker-compose.prod.yml) layers production settings on top of the dev Compose file:
+
+- Caddy in front, which gets a free Let's Encrypt certificate for your domain and redirects HTTP to HTTPS.
+- The `prod` profile.
+- PostgreSQL and Redis no longer published to the internet.
+- A memory limit for the JVM, and restart policies on every service.
+
+```bash
+cp .env.example .env            # fill in: SITE_ADDRESS, APP_BASE_URL, POSTGRES_PASSWORD, APP_SHORT_CODE_SECRET, ...
+docker compose -f docker-compose.yml -f docker-compose.prod.yml up -d --build
+```
+
+Point your domain's DNS A record at the server before the first start, so Caddy can get the certificate.
+`POSTGRES_PASSWORD` is applied only when the database volume is first created. To change it later, run
+`ALTER USER` in PostgreSQL as well.
+
+### AWS (ECS Fargate + RDS + ElastiCache + ALB)
+
+Run the same image with `SPRING_PROFILES_ACTIVE=prod`.
+
+- **Secrets:** inject `SPRING_DATASOURCE_PASSWORD` and `APP_SHORT_CODE_SECRET` from AWS Secrets Manager through
+  the task definition's `secrets`.
+- **Health check:** point the ALB target group at `/actuator/health/readiness`. It covers the database, but
+  not Redis, because the app keeps working without Redis.
+- **Scaling:** keep one task per Snowflake machine ID until machine-ID leasing is added (see the roadmap).
 
 ## Testing
 
@@ -261,56 +310,70 @@ rule with a `CHECK` constraint.
 ./mvnw verify
 ```
 
-There are 91 tests. Integration tests run against **real PostgreSQL 17 and Redis 7.4 containers** through
+There are 171 tests. Integration tests run against **real PostgreSQL 17 and Redis 7.4 containers** through
 Testcontainers, so Docker must be running. Without Docker, the integration tests are skipped and the unit
 tests still run.
 
-| Area                | What is covered                                                                       |
-|---------------------|---------------------------------------------------------------------------------------|
-| Snowflake           | Bit layout, sequence overflow, clock drift tolerance and failure, 200k IDs across 8 threads |
-| Base62              | Known values, round-trips, `Long.MAX_VALUE`, invalid input and overflow                 |
-| Cache-aside         | MISS then HIT, served from Redis after the row is deleted, negative caching, TTL capped by expiry, Redis outage |
-| Rate limiting       | 429 with `Retry-After`, per-client buckets, refill over time, key TTL, fail-open        |
-| Aliases, 301/302, expiry | Conflicts, reserved words, validation, redirect status and headers, 410 Gone       |
-| Web UI              | Static files served, never mistaken for short codes, HTML error pages for browsers, JSON for API clients, HTML escaping |
+| Area | What is covered |
+|------|-----------------|
+| IDs and codes | Snowflake bit layout, sequence overflow, clock drift, 200k IDs across 8 threads. Cipher is reversible, never collides on 100k consecutive IDs, shows the avalanche effect, and gives different output per secret. Base62 |
+| Cache-aside | MISS then HIT, served from Redis after the row is deleted, negative caching, TTL capped by expiry, Redis outage, eviction on edit, delete and disable |
+| Auth | Sign-up and log-in, email normalisation, BCrypt storage, identical errors for wrong password and unknown email, per-account login limiting, logout, session id rotation, sessions in Redis, cookie flags |
+| CSRF and API keys | Forged request without token → 403, wrong token → 403, anonymous needs none. Keys stored hashed, authenticate as their owner, stateless, revocable, can't manage keys |
+| Ownership | My links (only mine, paginated), edit destination or expiry, delete, someone else's link → 403, admin override, 301 can't change |
+| Abuse | Malicious URL refused, shorteners blocked (including subdomains, not look-alikes), provider down → accepted unchecked, re-scan disables and stops the redirect, reports, admin disable/enable, admin-only access |
+| Jobs | Batched purge (25 rows in batches of 10), skipped while another instance holds the lock, lock release and expiry, never deleting someone else's lock |
+| Web | Security headers, HSTS only over HTTPS, readiness includes the database, HTML vs JSON errors, static files never treated as codes, Safe Browsing client (request format, key in header, errors) |
 
 ## Configuration
 
 Every setting can be overridden with an environment variable.
 
-| Variable                          | Default                 | Notes                                    |
-|-----------------------------------|-------------------------|------------------------------------------|
-| `SPRING_DATASOURCE_URL`           | `jdbc:postgresql://localhost:5433/urlshortener` |                  |
-| `SPRING_DATA_REDIS_HOST` / `_PORT`| `localhost` / `6380`    |                                          |
-| `APP_BASE_URL`                    | `http://localhost:8080` | Used to build `shortUrl`                 |
-| `APP_SNOWFLAKE_MACHINE_ID`        | `0`                     | **Must be unique per instance** (0-1023) |
-| `APP_CACHE_TTL`                   | `24h`                   |                                          |
-| `APP_RATE_LIMIT_ENABLED`          | `true`                  |                                          |
+| Variable | Default | Notes |
+|----------|---------|-------|
+| `SPRING_PROFILES_ACTIVE` | (none) | `prod`: no default secrets, secure cookies |
+| `SPRING_DATASOURCE_URL` / `_USERNAME` / `_PASSWORD` | local Docker values | |
+| `SPRING_DATA_REDIS_HOST` / `_PORT` | `localhost` / `6380` | |
+| `APP_BASE_URL` | `http://localhost:8080` | Goes in front of every short code |
+| `APP_SHORT_CODE_SECRET` | dev-only value | **Required in production**, 32+ characters, keep secret |
+| `APP_SNOWFLAKE_MACHINE_ID` | `0` | **Unique per instance** (0-1023) |
+| `APP_AUTH_ADMIN_EMAILS` (Compose: `ADMIN_EMAILS`) | empty | Comma-separated. These accounts get the admin role |
+| `APP_SAFETY_GOOGLE_API_KEY` (Compose: `GOOGLE_SAFE_BROWSING_API_KEY`) | empty | Turns on Safe Browsing |
+| `APP_RATE_LIMIT_ENABLED` | `true` | |
 
-See [application.yml](src/main/resources/application.yml) for the full list.
+See [application.yml](src/main/resources/application.yml) and
+[application-prod.yml](src/main/resources/application-prod.yml) for everything else.
 
 ## Project layout
 
 ```
 src/main/java/com/urlshortener/
-├── id/          SnowflakeIdGenerator, Base62
-├── url/         ShortUrl entity, repository, UrlService (cache-aside), UrlCache, validation, cleanup job
+├── id/          SnowflakeIdGenerator, IdObfuscator (Feistel cipher), ShortCodeGenerator, Base62
+├── url/         ShortUrl entity, UrlService (create, cache-aside redirect, edit, delete), UrlCache,
+│                LinkCacheInvalidator (delayed double delete), validation, cleanup job
+├── security/    SecurityConfig, accounts, sessions, API keys, password policy, login limits
+├── safety/      Safe Browsing client, blocklist, re-scan job
+├── moderation/  Reports, admin disable/enable
 ├── ratelimit/   @RateLimited, interceptor, Redis token bucket
-├── web/         REST controllers, DTOs, error handling (JSON problem details or HTML pages)
-└── config/      Typed properties, beans, MVC config
+├── lock/        Redis distributed lock for scheduled jobs
+├── web/         REST controllers, error handling (JSON problem details or HTML pages)
+└── config/      Typed properties, beans
 src/main/resources/
-├── static/                  Web UI: index.html, assets/app.css, assets/app.js
+├── static/                  Web UI: index, login, account, report pages + assets/*.js|css
 ├── pages/link-error.html    Browser error page (404 / 410 / 429)
-├── db/migration/            Flyway SQL
+├── db/migration/            Flyway SQL (V1 links, V2 accounts, ownership, moderation)
 └── scripts/token_bucket.lua
+deploy/Caddyfile             HTTPS reverse proxy for docker-compose.prod.yml
 ```
 
 ## Roadmap
 
 - [x] Snowflake IDs, Base62 codes, cache-aside with Redis, token-bucket rate limiting
-- [x] Custom aliases, expiry, 301 vs 302, Docker Compose, Testcontainers
-- [x] Web UI served by the same app, with browser-friendly error pages
-- [ ] Click analytics: publish click events to **Kafka** and aggregate them asynchronously, off the redirect path
-- [ ] Deploy to **AWS**: ECS Fargate, RDS PostgreSQL, ElastiCache Redis, ALB
-- [ ] Machine ID leasing through Redis, so instances can autoscale without manually assigned IDs
-- [ ] Authentication and link ownership (edit and delete), plus a single-flight lock against cache stampedes
+- [x] Custom aliases, expiry, 301 vs 302, Docker Compose, Testcontainers, web UI
+- [x] **Production hardening, phase 1:** unguessable codes, accounts and API keys, link ownership, abuse
+      protection (Safe Browsing, blocklist, reports, kill switch), security headers, production profile with
+      HTTPS, readiness on the database, batched and locked cleanup
+- [ ] **Phase 2, operate it:** metrics and dashboards (cache hit ratio, p99 latency), structured logs and
+      tracing, Terraform, a CD pipeline, load tests
+- [ ] **Phase 3, scale it:** machine-ID leasing for autoscaling, a circuit breaker and single-flight cache
+      loading, read replicas, click analytics with **Kafka**

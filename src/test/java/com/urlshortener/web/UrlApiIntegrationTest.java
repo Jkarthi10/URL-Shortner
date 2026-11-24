@@ -35,7 +35,7 @@ class UrlApiIntegrationTest extends AbstractIntegrationTest {
                         .content("{\"longUrl\": \"" + LONG_URL + "\"}"))
                 .andExpect(status().isCreated())
                 .andExpect(header().string("Location", matchesPattern(".*/api/v1/urls/[0-9a-zA-Z]+$")))
-                .andExpect(jsonPath("$.shortCode").value(matchesPattern("^[0-9a-zA-Z]{8,11}$")))
+                .andExpect(jsonPath("$.shortCode").value(matchesPattern("^[0-9a-zA-Z]{11}$")))
                 .andExpect(jsonPath("$.shortUrl").value(matchesPattern("^http://localhost:8080/[0-9a-zA-Z]+$")))
                 .andExpect(jsonPath("$.longUrl").value(LONG_URL))
                 .andExpect(jsonPath("$.customAlias").value(false))
