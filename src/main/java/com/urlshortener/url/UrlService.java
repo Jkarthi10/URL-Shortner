@@ -230,6 +230,11 @@ public class UrlService {
         log.info("Short URL {} deleted by user {}", shortCode, requester.userId());
     }
 
+    /** The link, if the requester owns it or is an admin; otherwise 404 or 403. */
+    public ShortUrl getManageable(String shortCode, Requester requester) {
+        return requireManageable(shortCode, requester);
+    }
+
     private ShortUrl requireManageable(String shortCode, Requester requester) {
         ShortUrl url = getDetails(shortCode);
         if (!requester.admin() && !url.isOwnedBy(requester.userId())) {

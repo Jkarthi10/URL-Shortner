@@ -565,6 +565,25 @@ code.item-sub { font-family: var(--mono); }
 .item-actions { display: flex; gap: 6px; flex-shrink: 0; }
 .report-details { margin: 6px 0 0; font-size: 14px; color: var(--text); }
 
+.badge-clicks { background: var(--accent-soft); color: var(--accent); }
+
+/* Click stats: 30 day bars */
+.stats-panel { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border); }
+.stats-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 4px 12px; margin-bottom: 10px; font-size: 15px; }
+.spark {
+  display: grid;
+  grid-template-columns: repeat(30, minmax(0, 1fr));
+  align-items: end;
+  gap: 3px;
+  height: 96px;
+  padding: 6px 0 0;
+  border-bottom: 1px solid var(--border-strong);
+}
+.spark .bar { background: var(--accent); border-radius: 3px 3px 0 0; min-height: 3px; }
+.spark .bar.is-zero { background: var(--border); }
+.spark .bar:hover { background: var(--accent-hover); }
+.spark-axis { display: flex; justify-content: space-between; margin-top: 6px; }
+
 .edit-form { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border); }
 .edit-grid { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: 8px; }
 .edit-actions { display: flex; align-items: center; gap: 8px; margin-top: 10px; }

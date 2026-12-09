@@ -1,5 +1,6 @@
 package com.urlshortener.web;
 
+import com.urlshortener.analytics.ClickStatsService;
 import com.urlshortener.common.ApiException;
 import com.urlshortener.config.AppProperties;
 import com.urlshortener.security.ApiKey;
@@ -27,7 +28,10 @@ import org.springframework.web.bind.annotation.RestController;
 
 import java.time.Clock;
 import java.time.Instant;
+import java.time.LocalDate;
+import java.time.ZoneOffset;
 import java.util.List;
+import java.util.Map;
 
 /** The signed-in user's own links and API keys. */
 @RestController
@@ -36,12 +40,15 @@ public class AccountController {
 
     private final UrlService urlService;
     private final ApiKeyService apiKeyService;
+    private final ClickStatsService clickStats;
     private final String baseUrl;
     private final Clock clock;
 
-    public AccountController(UrlService urlService, ApiKeyService apiKeyService, AppProperties properties, Clock clock) {
+    public AccountController(UrlService urlService, ApiKeyService apiKeyService, ClickStatsService clickStats,
+                             AppProperties properties, Clock clock) {
         this.urlService = urlService;
         this.apiKeyService = apiKeyService;
+        this.clickStats = clickStats;
         this.baseUrl = properties.baseUrl();
         this.clock = clock;
     }
@@ -64,15 +71,33 @@ public class AccountController {
     public record CreateApiKeyRequest(@NotBlank @Size(max = 64) String name) {
     }
 
+    /** @param days oldest first, one entry per UTC day, zeros included, so a chart can plot it directly */
+    public record LinkStatsResponse(String shortCode, long totalClicks, List<ClickStatsService.DayCount> days) {
+    }
+
     @GetMapping("/urls")
     public PageResponse<ShortUrlResponse> myLinks(@AuthenticationPrincipal UserPrincipal user,
                                                   @RequestParam(defaultValue = "0") int page,
                                                   @RequestParam(defaultValue = "20") int size) {
         Page<ShortUrl> links = urlService.listOwnedBy(user.id(), page, size);
+        Map<Long, Long> clicks = clickStats.totals(links.getContent().stream().map(ShortUrl::getId).toList());
         Instant now = clock.instant();
         return new PageResponse<>(
-                links.getContent().stream().map(url -> ShortUrlResponse.from(url, baseUrl, now)).toList(),
+                links.getContent().stream()
+                        .map(url -> ShortUrlResponse.from(url, baseUrl, now, clicks.getOrDefault(url.getId(), 0L)))
+                        .toList(),
                 links.getNumber(), links.getSize(), links.getTotalElements(), links.hasNext());
+    }
+
+    /** Clicks per day for one of my links (admins: any link). Counts arrive from Kafka within seconds. */
+    @GetMapping("/urls/{code}/stats")
+    public LinkStatsResponse linkStats(@PathVariable String code, @AuthenticationPrincipal UserPrincipal user,
+                                       @RequestParam(defaultValue = "30") int days) {
+        ShortUrl url = urlService.getManageable(code, UrlController.requester(user));
+        LocalDate today = LocalDate.ofInstant(clock.instant(), ZoneOffset.UTC);
+        return new LinkStatsResponse(url.getShortCode(),
+                clickStats.totals(List.of(url.getId())).getOrDefault(url.getId(), 0L),
+                clickStats.daily(url.getId(), days, today));
     }
 
     @GetMapping("/api-keys")

@@ -1,10 +1,13 @@
 package com.urlshortener.web;
 
+import com.urlshortener.analytics.ClickEventPublisher;
 import com.urlshortener.ratelimit.RateLimited;
 import com.urlshortener.url.RedirectTarget;
 import com.urlshortener.url.RedirectType;
 import com.urlshortener.url.UrlService;
+import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.http.CacheControl;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -17,9 +20,11 @@ import java.time.Duration;
 public class RedirectController {
 
     private final UrlService urlService;
+    private final ClickEventPublisher clicks;
 
-    public RedirectController(UrlService urlService) {
+    public RedirectController(UrlService urlService, ClickEventPublisher clicks) {
         this.urlService = urlService;
+        this.clicks = clicks;
     }
 
     /**
@@ -29,12 +34,16 @@ public class RedirectController {
      *
      * <p>Short codes never contain a dot, so paths such as {@code /index.html} or {@code /favicon.svg}
      * don't match this mapping and fall through to the static web UI.
+     *
+     * <p>Each successful redirect hands a click event to Kafka (see {@link ClickEventPublisher}) without
+     * waiting for it.
      */
     @GetMapping("/{code:[A-Za-z0-9_-]+}")
     @RateLimited("redirect")
-    public ResponseEntity<Void> redirect(@PathVariable String code) {
+    public ResponseEntity<Void> redirect(@PathVariable String code, HttpServletRequest request) {
         UrlService.Resolution resolution = urlService.resolve(code);
         RedirectTarget target = resolution.target();
+        clicks.recordClick(code, request.getMethod(), request.getHeader(HttpHeaders.USER_AGENT));
 
         CacheControl cacheControl = target.redirectType() == RedirectType.PERMANENT
                 ? CacheControl.maxAge(Duration.ofDays(365)).cachePublic()

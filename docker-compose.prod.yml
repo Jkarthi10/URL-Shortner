@@ -33,6 +33,11 @@ services:
     ports: !reset []
     restart: unless-stopped
 
+  kafka:
+    ports: !reset []
+    mem_limit: 640m              # 256 MB heap + JVM overhead
+    restart: unless-stopped
+
   caddy:
     image: caddy:2-alpine
     ports:

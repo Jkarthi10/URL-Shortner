@@ -124,7 +124,9 @@ function renderLink(link) {
     DISABLED: el('span', { className: 'badge badge-danger', textContent: 'Disabled', title: 'Disabled by moderation' }),
   }[link.status];
 
+  const clicks = Number(link.clicks ?? 0);
   const meta = el('div', { className: 'item-meta' }, statusBadge,
+    el('span', { className: 'badge badge-clicks', textContent: `${clicks.toLocaleString()} click${clicks === 1 ? '' : 's'}` }),
     el('span', { className: 'badge', textContent: String(link.redirectStatus) }));
   if (link.expiresAt && link.status !== 'DISABLED') {
     const past = new Date(link.expiresAt) <= new Date();
@@ -146,7 +148,16 @@ function renderLink(link) {
   copy.setAttribute('aria-label', `Copy ${displayUrl(link.shortUrl)}`);
   copy.addEventListener('click', () => copyToClipboard(link.shortUrl, copy));
 
-  const actions = el('div', { className: 'item-actions' }, copy);
+  const statsPanel = el('div', { className: 'stats-panel', hidden: true });
+  const stats = el('button', { type: 'button', className: 'btn btn-secondary btn-sm', textContent: 'Stats' });
+  stats.setAttribute('aria-expanded', 'false');
+  stats.addEventListener('click', () => {
+    statsPanel.hidden = !statsPanel.hidden;
+    stats.setAttribute('aria-expanded', String(!statsPanel.hidden));
+    if (!statsPanel.hidden) loadStats(link, statsPanel);
+  });
+
+  const actions = el('div', { className: 'item-actions' }, copy, stats);
   const editForm = link.status === 'DISABLED' ? null : renderEditForm(link, item);
   if (editForm) {
     const edit = el('button', { type: 'button', className: 'btn btn-secondary btn-sm', textContent: 'Edit' });
@@ -162,9 +173,41 @@ function renderLink(link) {
   confirmClick(remove, 'Confirm delete', () => deleteLink(link, item));
   actions.append(remove);
 
-  item.append(el('div', { className: 'item-row' }, main, actions));
+  item.append(el('div', { className: 'item-row' }, main, actions), statsPanel);
   if (editForm) item.append(editForm);
   return item;
+}
+
+/** Last 30 days of clicks as a bar chart. Counts arrive through Kafka, usually within a second or two. */
+async function loadStats(link, panel) {
+  panel.replaceChildren(el('p', { className: 'hint', textContent: 'Loading…' }));
+  const result = await call('GET', `/api/v1/me/urls/${encodeURIComponent(link.shortCode)}/stats?days=30`);
+  if (!result.ok) {
+    panel.replaceChildren(el('p', { className: 'field-error', textContent: problemMessage(result) }));
+    return;
+  }
+  const { totalClicks, days } = result.data;
+  const recent = days.reduce((sum, d) => sum + d.clicks, 0);
+  const peak = Math.max(1, ...days.map((d) => d.clicks));
+  const label = (iso) => new Date(`${iso}T00:00:00Z`).toLocaleDateString(undefined, { day: 'numeric', month: 'short', timeZone: 'UTC' });
+
+  const bars = el('div', { className: 'spark', role: 'img' });
+  bars.setAttribute('aria-label', `${recent} clicks in the last 30 days`);
+  days.forEach((d) => {
+    const bar = el('div', { className: d.clicks ? 'bar' : 'bar is-zero', title: `${label(d.day)}: ${d.clicks} click${d.clicks === 1 ? '' : 's'}` });
+    bar.style.height = `${Math.max(3, Math.round((d.clicks / peak) * 100))}%`;
+    bars.append(bar);
+  });
+
+  panel.replaceChildren(
+    el('div', { className: 'stats-head' },
+      el('span', {}, el('b', { textContent: recent.toLocaleString() }), ' clicks in the last 30 days'),
+      el('span', { className: 'muted small', textContent: `${totalClicks.toLocaleString()} all time · busiest day ${peak === 1 && recent === 0 ? 0 : peak}` })),
+    bars,
+    el('div', { className: 'spark-axis muted small' },
+      el('span', { textContent: label(days[0].day) }),
+      el('span', { textContent: `${label(days[days.length - 1].day)} (UTC)` })),
+  );
 }
 
 function renderEditForm(link, item) {

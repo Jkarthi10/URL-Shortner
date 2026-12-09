@@ -23,6 +23,21 @@ spring:
       # Short timeouts: if Redis is down we'd rather fall back to PostgreSQL fast than hang redirects.
       timeout: 500ms
       connect-timeout: 500ms
+  kafka:
+    bootstrap-servers: localhost:9094   # Kafka from docker-compose.yml (containers use kafka:29092)
+    producer:
+      properties:
+        linger.ms: 20                   # group clicks into small batches
+        max.block.ms: 2000              # the background sender gives up quickly if Kafka is unreachable
+        request.timeout.ms: 5000
+        delivery.timeout.ms: 15000
+    consumer:
+      group-id: click-aggregator
+      auto-offset-reset: earliest       # a brand-new consumer group starts from the oldest unread click
+      max-poll-records: 500
+    admin:
+      operation-timeout: 5s             # don't hold up startup for long if Kafka is down
+      fail-fast: false
   session:
     # Browser sessions live in Redis, so any app instance can serve any signed-in user.
     timeout: 7d
@@ -123,6 +138,11 @@ app:
       cron: "0 15 * * * *"         # hourly, at :15
       batch-size: 500
       recheck-after: 7d
+  analytics:
+    enabled: true                  # click events through Kafka -> per-link daily counts in PostgreSQL
+    topic: clicks
+    partitions: 3
+    queue-capacity: 10000          # clicks waiting to be sent; extra ones are dropped, redirects never wait
   cleanup:
     enabled: true
     cron: "0 0 * * * *"            # hourly

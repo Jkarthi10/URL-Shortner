@@ -1,9 +1,12 @@
 # URL Shortener
 
-A URL shortener built with **Java 21, Spring Boot 4, PostgreSQL and Redis**, packaged with **Docker Compose**.
+A URL shortener built with **Java 21, Spring Boot 4, PostgreSQL, Redis and Kafka**, packaged with
+**Docker Compose**.
 
 - Unguessable short codes, made from Snowflake IDs that are scrambled with a secret key.
 - Redirects cached in Redis (cache-aside).
+- Click analytics through **Kafka**: redirects publish click events without waiting, and a consumer counts
+  them into PostgreSQL exactly once.
 - A distributed token-bucket rate limiter.
 - Accounts with Redis-backed sessions, personal API keys, and link ownership.
 - Abuse protection: Google Safe Browsing checks, a blocklist of other shorteners, visitor reports, and an
@@ -50,11 +53,12 @@ ADMIN_EMAILS=you@example.com docker compose up --build
 | Health     | http://localhost:8080/actuator/health    |
 | PostgreSQL | `localhost:5433` (user/pass `shortener`) |
 | Redis      | `localhost:6380`                         |
+| Kafka      | `localhost:9094`                         |
 
-Sign up with the email you put in `ADMIN_EMAILS` to get the admin role. PostgreSQL and Redis are published on
-5433 and 6380 so they don't clash with local installs.
+Sign up with the email you put in `ADMIN_EMAILS` to get the admin role. PostgreSQL, Redis and Kafka are
+published on 5433, 6380 and 9094 so they don't clash with local installs.
 
-**Run the app from your IDE instead:** start only the dependencies with `docker compose up -d postgres redis`,
+**Run the app from your IDE instead:** start only the dependencies with `docker compose up -d postgres redis kafka`,
 then run `./mvnw spring-boot:run`. Alternatively, `./mvnw spring-boot:test-run` starts throwaway containers
 through Testcontainers.
 
@@ -82,7 +86,7 @@ curl -s localhost:8080/api/v1/me/urls -H "Authorization: Bearer usk_..."
 |------|--------------|
 | `/` | Shorten a link: custom alias, expiry presets or a date picker, 301 or 302. Shows the rate limit as it changes and a `Retry-After` countdown on 429. Recent links are kept in `localStorage`. |
 | `/login.html` | Log in or sign up. |
-| `/account.html` | **My links**: list, copy, change destination or expiry, delete. **API keys**: create (shown once), revoke. **Moderation** (admins only): open reports, disable or enable any link. |
+| `/account.html` | **My links**: list with click counts, a 30-day click chart per link, copy, change destination or expiry, delete. **API keys**: create (shown once), revoke. **Moderation** (admins only): open reports, disable or enable any link. |
 | `/report.html` | Anyone can report a phishing, malware or spam link. |
 
 People who open a dead link in a browser see a readable page ("Link not found", "This link has expired",
@@ -109,7 +113,8 @@ file handler and never touch Redis or PostgreSQL.
 | GET    | `/{code}` | anyone | Redirect (301/302); 404, 410 (expired or disabled), 429 |
 | POST   | `/api/v1/auth/signup` · `/login` · `/logout` | anyone | Session-based auth for the web UI. Returns a CSRF token |
 | GET    | `/api/v1/auth/session` | anyone | Am I signed in? Always 200 |
-| GET    | `/api/v1/me/urls?page=&size=` | signed in | My links, newest first |
+| GET    | `/api/v1/me/urls?page=&size=` | signed in | My links, newest first, each with its all-time `clicks` |
+| GET    | `/api/v1/me/urls/{code}/stats?days=30` | owner, admin | Clicks per UTC day (zeros included, up to 90 days) and the all-time total |
 | GET/POST/DELETE | `/api/v1/me/api-keys[/{id}]` | signed in, browser session only | List, create or revoke API keys |
 | POST   | `/api/v1/reports` | anyone | Report a link: `{link, reason: PHISHING/MALWARE/SPAM/OTHER, details}` |
 | GET    | `/api/v1/admin/reports` | admin | Open reports, with each link's current state |
@@ -138,12 +143,16 @@ flowchart LR
     C[Clicks] -->|GET /code| A
     A -->|cache, rate limits, sessions, locks| R[(Redis)]
     A -->|source of truth| P[(PostgreSQL)]
+    A -.->|click events, fire and forget| K[[Kafka topic: clicks]]
+    K -->|batches| AG[Click consumer]
+    AG -->|daily counts + offsets, one transaction| P
     A -.->|URL reputation| G[Google Safe Browsing]
     F[Flyway] -->|migrations| P
 ```
 
 Each instance is stateless. Redis holds the shared cache, rate-limit buckets, sessions and job locks, so any
 number of instances can run behind a load balancer as long as each one has a unique Snowflake machine ID.
+Kafka decouples analytics from redirects: a slow or unavailable Kafka never slows a redirect down.
 
 ## Design decisions
 
@@ -246,6 +255,39 @@ own Redis instance, so that cache pressure can never evict them.
 So a `PERMANENT` link can't have an expiry date (the database also enforces this with a `CHECK` constraint),
 and its destination can't be edited.
 
+### Click analytics with Kafka
+
+```
+GET /abc ──▶ app ──▶ 302 redirect               (the visitor never waits for Kafka)
+               │
+               └─▶ in-memory queue ──▶ sender thread ──▶ Kafka topic "clicks" (3 partitions, keyed by code)
+                                                               │  batches of up to 500
+                                          ClickConsumer ◀──────┘
+                                               │  one PostgreSQL transaction:
+                                               ├─ add counts to link_clicks_daily (per link, per UTC day)
+                                               └─ store the next offset per partition
+```
+
+- **Redirects never wait.** The request thread only drops a tiny event (`{"code","at"}`) into a bounded
+  in-memory queue. One background thread sends to Kafka. If Kafka is slow or down, the queue fills and clicks
+  are dropped and counted in the logs, but redirects carry on: analytics are best-effort, redirects are not.
+- **What counts as a click.** `GET` only (not `HEAD`), and not bots or link-preview fetchers (Slack, WhatsApp,
+  crawlers), which would otherwise inflate a link's numbers every time it's pasted into a chat. No IP address
+  or user agent is stored.
+- **Ordering and scale.** Events are keyed by short code, so one link's clicks stay in order on one partition,
+  and up to three consumers could share the work.
+- **Exactly-once counting.** Kafka delivers *at least* once: after a crash or rebalance, a batch can arrive
+  again. The consumer stores, per partition, the next offset it hasn't counted, **in the same database
+  transaction** as the counts, and skips anything below it. Either both are saved or neither is. If the topic
+  is ever recreated, offsets restart at 0; a stored offset past the partition's end can only mean that, so the
+  bookkeeping resets instead of ignoring every new click.
+- **Few writes.** Each batch becomes one upsert per link per day
+  (`INSERT … ON CONFLICT DO UPDATE SET clicks = clicks + …`), not one row per click.
+- **Clean deletes.** Counts are keyed by the link's id with `ON DELETE CASCADE`, so deleting a link deletes its
+  stats, and a freed custom alias that is claimed again starts from zero.
+- **Private.** Click counts appear only to the link's owner (and admins): in "My links" and
+  `/api/v1/me/urls/{code}/stats`, never in the public link details.
+
 ### Link expiry and cleanup
 
 - **Lazy enforcement.** Every redirect checks `expiresAt`. An expired link answers `410 Gone`.
@@ -282,8 +324,9 @@ non-commercial use; a commercial service would use Google's Web Risk API.
 
 - Caddy in front, which gets a free Let's Encrypt certificate for your domain and redirects HTTP to HTTPS.
 - The `prod` profile.
-- PostgreSQL and Redis no longer published to the internet.
-- A memory limit for the JVM, and restart policies on every service.
+- PostgreSQL, Redis and Kafka no longer published to the internet.
+- Memory limits for the app (768 MB) and Kafka (640 MB, 256 MB heap), and restart policies on every service.
+  The whole stack uses about 0.8-1 GB, so a 2 GB server with 2 GB of swap is enough.
 
 ```bash
 cp .env.example .env            # fill in: SITE_ADDRESS, APP_BASE_URL, POSTGRES_PASSWORD, APP_SHORT_CODE_SECRET, ...
@@ -310,9 +353,9 @@ Run the same image with `SPRING_PROFILES_ACTIVE=prod`.
 ./mvnw verify
 ```
 
-There are 171 tests. Integration tests run against **real PostgreSQL 17 and Redis 7.4 containers** through
-Testcontainers, so Docker must be running. Without Docker, the integration tests are skipped and the unit
-tests still run.
+There are 189 tests. Integration tests run against **real PostgreSQL 17, Redis 7.4 and Kafka 4.2 containers**
+through Testcontainers, so Docker must be running. Without Docker, the integration tests are skipped and the
+unit tests still run.
 
 | Area | What is covered |
 |------|-----------------|
@@ -323,6 +366,7 @@ tests still run.
 | Ownership | My links (only mine, paginated), edit destination or expiry, delete, someone else's link → 403, admin override, 301 can't change |
 | Abuse | Malicious URL refused, shorteners blocked (including subdomains, not look-alikes), provider down → accepted unchecked, re-scan disables and stops the redirect, reports, admin disable/enable, admin-only access |
 | Jobs | Batched purge (25 rows in batches of 10), skipped while another instance holds the lock, lock release and expiry, never deleting someone else's lock |
+| Click analytics | End to end through a real broker (redirect → Kafka → consumer → stats API), HEAD and bots not counted, a redelivered batch not counted twice, partitions tracked separately, recovery after the topic is recreated, malformed events and deleted links skipped, stats deleted with their link, owner-only access, a full queue drops clicks without blocking |
 | Web | Security headers, HSTS only over HTTPS, readiness includes the database, HTML vs JSON errors, static files never treated as codes, Safe Browsing client (request format, key in header, errors) |
 
 ## Configuration
@@ -334,6 +378,8 @@ Every setting can be overridden with an environment variable.
 | `SPRING_PROFILES_ACTIVE` | (none) | `prod`: no default secrets, secure cookies |
 | `SPRING_DATASOURCE_URL` / `_USERNAME` / `_PASSWORD` | local Docker values | |
 | `SPRING_DATA_REDIS_HOST` / `_PORT` | `localhost` / `6380` | |
+| `SPRING_KAFKA_BOOTSTRAP_SERVERS` | `localhost:9094` | Compose sets `kafka:29092` |
+| `APP_ANALYTICS_ENABLED` | `true` | Publish click events and run the consumer |
 | `APP_BASE_URL` | `http://localhost:8080` | Goes in front of every short code |
 | `APP_SHORT_CODE_SECRET` | dev-only value | **Required in production**, 32+ characters, keep secret |
 | `APP_SNOWFLAKE_MACHINE_ID` | `0` | **Unique per instance** (0-1023) |
@@ -354,6 +400,7 @@ src/main/java/com/urlshortener/
 ├── security/    SecurityConfig, accounts, sessions, API keys, password policy, login limits
 ├── safety/      Safe Browsing client, blocklist, re-scan job
 ├── moderation/  Reports, admin disable/enable
+├── analytics/   Kafka click publisher, exactly-once click aggregator and consumer, click stats
 ├── ratelimit/   @RateLimited, interceptor, Redis token bucket
 ├── lock/        Redis distributed lock for scheduled jobs
 ├── web/         REST controllers, error handling (JSON problem details or HTML pages)
@@ -361,7 +408,7 @@ src/main/java/com/urlshortener/
 src/main/resources/
 ├── static/                  Web UI: index, login, account, report pages + assets/*.js|css
 ├── pages/link-error.html    Browser error page (404 / 410 / 429)
-├── db/migration/            Flyway SQL (V1 links, V2 accounts, ownership, moderation)
+├── db/migration/            Flyway SQL (V1 links, V2 accounts, ownership, moderation, V3 click analytics)
 └── scripts/token_bucket.lua
 deploy/Caddyfile             HTTPS reverse proxy for docker-compose.prod.yml
 ```
@@ -373,9 +420,9 @@ deploy/Caddyfile             HTTPS reverse proxy for docker-compose.prod.yml
 - [x] **Production hardening, phase 1:** unguessable codes, accounts and API keys, link ownership, abuse
       protection (Safe Browsing, blocklist, reports, kill switch), security headers, production profile with
       HTTPS, readiness on the database, batched and locked cleanup
-- [ ] **Phase 2, operate it:** metrics and dashboards (cache hit ratio, p99 latency), structured logs and
-      tracing, Terraform, a CD pipeline, load tests
+- [x] **Click analytics with Kafka:** non-blocking click events, exactly-once counting into PostgreSQL,
+      per-link stats and a 30-day chart
+- [ ] **Phase 2, operate it:** metrics and dashboards (cache hit ratio, p99 latency, consumer lag), structured
+      logs and tracing, Terraform, a CD pipeline, load tests
 - [ ] **Phase 3, scale it:** machine-ID leasing for autoscaling, a circuit breaker and single-flight cache
-      loading, read replicas, click analytics with **Kafka**
-#   U R L - S h o r t n e r  
- 
+      loading, read replicas, more Kafka consumers (top referrers, countries)
